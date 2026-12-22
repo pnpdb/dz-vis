@@ -184,7 +184,7 @@ import TitleBar from '@/components/TitleBar.vue'
 const router = useRouter()
 const route = useRoute()
 const carStore = useCarStore()
-const appTitle = ref('渡众智能沙盘云控平台')
+const appTitle = ref('太原理工智能沙盘云控平台')
 
 const deriveVehicleId = () => {
   const queryId = parseVehicleId(route.query.vehicleId, 0)

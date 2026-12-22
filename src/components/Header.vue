@@ -639,14 +639,14 @@ const settings = ref({
     autoStart: false,
     logLevel: 'INFO',
     cacheSize: 1000,
-    appTitle: '渡众智能沙盘云控平台',
+    appTitle: '太原理工智能沙盘云控平台',
     coordinateOffsetX: 0,
     coordinateOffsetY: 0,
     elevationZThreshold: 0
 });
 
 // 动态标题
-const appTitle = ref('渡众智能沙盘云控平台');
+const appTitle = ref('太原理工智能沙盘云控平台');
 
 // 模型设置
 const modelSettings = ref({
@@ -956,7 +956,7 @@ const resetSettings = () => {
         autoStart: false,
         logLevel: 'INFO',
         cacheSize: 1000,
-        appTitle: '渡众智能沙盘云控平台',
+        appTitle: '太原理工智能沙盘云控平台',
         coordinateOffsetX: 0,
         coordinateOffsetY: 0,
         elevationZThreshold: 0
@@ -1118,7 +1118,7 @@ onMounted(() => {
             settings.value.autoStart = !!res.auto_start;
             settings.value.logLevel = (res.log_level || 'INFO').toUpperCase();
             settings.value.cacheSize = Number(res.cache_size ?? 1000);
-            settings.value.appTitle = res.app_title || '渡众智能沙盘云控平台';
+            settings.value.appTitle = res.app_title || '太原理工智能沙盘云控平台';
             settings.value.coordinateOffsetX = Number(res.coordinate_offset_x ?? 0);
             settings.value.coordinateOffsetY = Number(res.coordinate_offset_y ?? 0);
             settings.value.elevationZThreshold = Number(res.elevation_z_threshold ?? 0);

@@ -297,7 +297,7 @@ impl VehicleDatabase {
                 log_level TEXT NOT NULL DEFAULT 'INFO',
                 cache_size INTEGER NOT NULL DEFAULT 512,
                 auto_start BOOLEAN NOT NULL DEFAULT 0,
-                app_title TEXT NOT NULL DEFAULT '渡众智能沙盘云控平台',
+                app_title TEXT NOT NULL DEFAULT '太原理工智能沙盘云控平台',
                 coordinate_offset_x REAL NOT NULL DEFAULT 0.0,
                 coordinate_offset_y REAL NOT NULL DEFAULT 0.0,
                 created_at TEXT NOT NULL,
@@ -319,7 +319,7 @@ impl VehicleDatabase {
             .execute(&self.pool).await; // 忽略错误，字段可能已存在
         
         // 为现有表添加app_title字段（如果不存在）
-        let _ = sqlx::query("ALTER TABLE app_settings ADD COLUMN app_title TEXT NOT NULL DEFAULT '渡众智能沙盘云控平台'")
+        let _ = sqlx::query("ALTER TABLE app_settings ADD COLUMN app_title TEXT NOT NULL DEFAULT '太原理工智能沙盘云控平台'")
             .execute(&self.pool).await; // 忽略错误，字段可能已存在
         
         // 为现有表添加elevation_z_threshold字段（如果不存在）
@@ -331,7 +331,7 @@ impl VehicleDatabase {
         if cnt == 0 {
             let now = Utc::now().to_rfc3339();
             sqlx::query(
-                r#"INSERT INTO app_settings (log_level, cache_size, auto_start, app_title, coordinate_offset_x, coordinate_offset_y, elevation_z_threshold, created_at, updated_at) VALUES ('INFO', 512, 0, '渡众智能沙盘云控平台', 0.0, 0.0, 0.0, ?, ?)"#
+                r#"INSERT INTO app_settings (log_level, cache_size, auto_start, app_title, coordinate_offset_x, coordinate_offset_y, elevation_z_threshold, created_at, updated_at) VALUES ('INFO', 512, 0, '太原理工智能沙盘云控平台', 0.0, 0.0, 0.0, ?, ?)"#
             ).bind(&now).bind(&now).execute(&self.pool).await?;
         }
 
@@ -424,7 +424,10 @@ impl VehicleDatabase {
             log_level: row.get("log_level"),
             cache_size: row.get("cache_size"),
             auto_start: row.get::<Option<i64>, _>("auto_start").unwrap_or(0) != 0,
-            app_title: row.get::<Option<String>, _>("app_title").unwrap_or("渡众智能沙盘云控平台".to_string()),
+            // 仅替换旧版默认标题，保留用户自定义标题和原有数据库记录。
+            app_title: row.get::<Option<String>, _>("app_title")
+                .filter(|title| title != "渡众智能沙盘云控平台")
+                .unwrap_or_else(|| "太原理工智能沙盘云控平台".to_string()),
             coordinate_offset_x: row.get::<Option<f64>, _>("coordinate_offset_x").unwrap_or(0.0),
             coordinate_offset_y: row.get::<Option<f64>, _>("coordinate_offset_y").unwrap_or(0.0),
             elevation_z_threshold: row.get::<Option<f64>, _>("elevation_z_threshold").unwrap_or(0.0),

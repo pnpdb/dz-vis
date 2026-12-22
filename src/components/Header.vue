@@ -333,7 +333,7 @@
                             <fa icon="car" class="about-icon" />
                         </div>
                         <h2 class="software-title">{{ appTitle }}</h2>
-                        <p class="software-subtitle">DZ CAR MANAGER</p>
+                        <p class="software-subtitle">DZSchedM20</p>
                     </div>
                     
                     <div class="info-section">
@@ -352,7 +352,7 @@
                     </div>
                     
                     <div class="copyright-section">
-                        <p class="copyright">© 2025 北京渡众机器人科技有限公司</p>
+                        <p class="copyright">© 2026 北京渡众机器人科技有限公司</p>
                         <p class="rights">保留所有权利</p>
                     </div>
                 </div>

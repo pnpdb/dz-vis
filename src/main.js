@@ -42,7 +42,7 @@ window.Toast = Toast;
 
 // 生产环境禁用console.debug，提升性能
 if (!Environment.isDevelopment()) {
-    const noop = () => {};
+    const noop = () => { };
     console.debug = noop;
     // 保留原始console用于必要时使用
     window.__originalConsoleDebug = console.debug;
@@ -56,9 +56,9 @@ if (Environment.isTauri()) {
         const lvl = (appSettings?.log_level || '').toString().toUpperCase();
         if (lvl) {
             logger.setLevel(lvl);
-            try { await jsInfo(`前端日志级别已应用: ${lvl}`); } catch (_) {}
+            try { await jsInfo(`前端日志级别已应用: ${lvl}`); } catch (_) { }
         }
-        
+
         // 预加载消息类型配置（统一前后端定义）
         try {
             await loadMessageTypesConfig();
@@ -83,7 +83,7 @@ setupGlobalErrorHandler(app);
 // Development mode enhancements
 if (Environment.isDevelopment()) {
     app.config.performance = true;
-    await jsDebug('DZ Car Manager - Development Mode');
+    await jsDebug('DZSchedM20 - Development Mode');
 }
 
 app.use(createPinia());
@@ -135,10 +135,10 @@ async function initializeApp() {
         await jsInfo('前端启动 initializeApp');
         // 获取store实例
         const carStore = useCarStore();
-        
+
         // 初始化Store（启动定期清理任务）
         carStore.init();
-        
+
         // 加载车辆连接数据
         await jsInfo('正在加载车辆连接数据');
         await carStore.loadVehicleConnections();
@@ -193,24 +193,24 @@ window.__cleanupStartupTimers = () => {
 // 应用关闭时清理所有资源
 window.addEventListener('beforeunload', () => {
     console.log('🧹 应用关闭，清理资源...');
-    
+
     // 清理启动定时器
     window.__cleanupStartupTimers();
-    
+
     // 清理 Scene3D
     try {
         if (destroyScene) destroyScene();
     } catch (e) {
         console.error('清理 Scene3D 失败:', e);
     }
-    
+
     // 清理路径渲染器
     try {
         if (destroyPathRenderer) destroyPathRenderer();
     } catch (e) {
         console.error('清理 PathRenderer 失败:', e);
     }
-    
+
     // 清理 CarStore（停止定期清理任务）
     try {
         const carStore = useCarStore();
@@ -220,7 +220,7 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 CarStore 失败:', e);
     }
-    
+
     // 清理 SocketManager
     try {
         if (socketManager && socketManager.cleanup) {
@@ -229,7 +229,7 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 SocketManager 失败:', e);
     }
-    
+
     // 清理 VideoProcessor
     try {
         if (window.__videoProcessorCleanup) {
@@ -238,7 +238,7 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 VideoProcessor 失败:', e);
     }
-    
+
     // 清理 ProtocolProcessor
     try {
         if (protocolProcessor && protocolProcessor.destroy) {
@@ -247,7 +247,7 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 ProtocolProcessor 失败:', e);
     }
-    
+
     // 清理 VideoStreamManager
     try {
         if (videoStreamManager && videoStreamManager.destroy) {
@@ -256,7 +256,7 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 VideoStreamManager 失败:', e);
     }
-    
+
     // 清理 Logger
     try {
         if (logger && logger.cleanup) {
@@ -265,6 +265,6 @@ window.addEventListener('beforeunload', () => {
     } catch (e) {
         console.error('清理 Logger 失败:', e);
     }
-    
+
     console.log('应用资源清理完成');
 });

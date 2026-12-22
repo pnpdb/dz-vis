@@ -2,7 +2,7 @@
     <div class="custom-title-bar">
         <div class="title-bar-drag-area" data-tauri-drag-region @dblclick="toggleMaximize">
             <span class="title-bar-title" data-tauri-drag-region>
-                DZ Car Manager
+                DZSchedM20
             </span>
         </div>
         <div class="title-bar-controls">

@@ -10,12 +10,12 @@ const detectTauriEnvironment = () => {
         if ('__TAURI_INTERNALS__' in window) {
             return true;
         }
-        
+
         // Tauri v1 兼容性检测
         if ('__TAURI__' in window) {
             return true;
         }
-        
+
         // 检测 Tauri API 是否可用
         try {
             return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
@@ -31,22 +31,22 @@ const detectTauriEnvironment = () => {
 
 // 应用信息
 export const APP_CONFIG = {
-    name: 'DZ Car Manager',
+    name: 'DZSchedM20',
     version: '1.100',
     description: '智能车辆管理系统',
-    
+
     // 开发者信息
     developer: {
         name: 'DZ Technologies',
         website: 'https://dz-tech.com',
         contact: 'support@dz-tech.com'
     },
-    
+
     // 环境配置
     isDev: import.meta.env.DEV,
     isProd: import.meta.env.PROD,
     isTauri: detectTauriEnvironment(),
-    
+
     // 默认设置
     defaults: {
         theme: 'dark',
@@ -76,7 +76,7 @@ export const PERFORMANCE_CONFIG = {
         shadowMap: false,
         sortObjects: false
     },
-    
+
     // 渲染配置
     rendering: {
         targetFPS: 60,
@@ -85,7 +85,7 @@ export const PERFORMANCE_CONFIG = {
         frameSkip: false,
         adaptiveQuality: true
     },
-    
+
     // 内存配置
     memory: {
         maxCacheSize: 100 * 1024 * 1024, // 100MB
@@ -103,7 +103,7 @@ export const UI_CONFIG = {
         easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
         disabled: false
     },
-    
+
     // 布局配置
     layout: {
         headerHeight: 80,
@@ -111,7 +111,7 @@ export const UI_CONFIG = {
         minWindowWidth: 1200,
         minWindowHeight: 800
     },
-    
+
     // 组件配置
     components: {
         updateInterval: 1000, // 1秒
@@ -125,13 +125,13 @@ export const NETWORK_CONFIG = {
     timeout: 10000, // 10秒
     retryCount: 3,
     retryDelay: 1000, // 1秒
-    
+
     // API配置
     api: {
         baseURL: import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000',
         timeout: 5000
     },
-    
+
     // Socket服务器配置 - 这些值将被Rust配置覆盖
     socket: {
         defaultPort: 8888, // 默认值，实际将从Rust获取
@@ -148,13 +148,13 @@ export const getAppConfig = async () => {
     if (cachedConfig) {
         return cachedConfig;
     }
-    
+
     try {
         // 检查是否在Tauri环境中
         if (APP_CONFIG.isTauri) {
             const { invoke } = await import('@tauri-apps/api/core');
             const rustConfig = await invoke('get_app_config');
-            
+
             // 合并配置，Rust配置优先
             cachedConfig = {
                 ...APP_CONFIG,
@@ -183,18 +183,18 @@ export const getAppConfig = async () => {
                 network: NETWORK_CONFIG
             };
         }
-        
+
         return cachedConfig;
     } catch (error) {
         console.warn('获取Rust配置失败，使用默认配置:', error);
-        
+
         // 失败时使用默认配置
         cachedConfig = {
             ...APP_CONFIG,
             performance: PERFORMANCE_CONFIG,
             network: NETWORK_CONFIG
         };
-        
+
         return cachedConfig;
     }
 };
@@ -209,7 +209,7 @@ export const getPortConfig = async () => {
     } catch (error) {
         console.warn('获取端口配置失败，使用默认配置:', error);
     }
-    
+
     // 返回默认端口配置
     return {
         socket_server: 8888,
@@ -228,7 +228,7 @@ export const STORAGE_CONFIG = {
         cache: 'dz-car-manager-cache',
         logs: 'dz-car-manager-logs'
     },
-    
+
     // 过期时间
     expiry: {
         cache: 24 * 60 * 60 * 1000, // 24小时
@@ -245,10 +245,10 @@ export const LOG_CONFIG = {
         WARN: 2,
         ERROR: 3
     },
-    
+
     // 初始日志级别（会被SQLite配置覆盖）
     currentLevel: import.meta.env.DEV ? 0 : 2, // 开发环境DEBUG，生产环境WARN（仅作为初始值）
-    
+
     // 日志格式
     format: {
         timestamp: true,
@@ -256,7 +256,7 @@ export const LOG_CONFIG = {
         component: true,
         stack: false // 仅错误级别显示堆栈
     },
-    
+
     // 输出配置
     output: {
         console: true,

@@ -189,7 +189,7 @@
 import { ref, onMounted, watch, onBeforeUnmount, computed, nextTick } from 'vue';
 import Toast from '@/utils/toast.js';
 import { TrafficLightAPI, SandboxAPI } from '@/utils/vehicleAPI.js';
-import { SANDBOX_LIGHTING_PROTOCOL } from '@/constants/messageTypes.js';
+import { socketManager } from '@/utils/socketManager.js';
 import { invoke } from '@tauri-apps/api/core';
 import { debug as plDebug, info as plInfo, warn as plWarn, error as plError } from '@tauri-apps/plugin-log';
 import { MjpegPlayer } from '@/utils/mjpegPlayer.js';
@@ -299,50 +299,8 @@ const trafficLightGroups = [
 ];
 const selectedTrafficLightId = ref(trafficLightGroups[0].mode);
 
-const lightSettings = ref({
-    barrier: false, // 停车抬杆
-    ambient: false, // 环境灯
-    building: false, // 建筑灯
-    street: false, // 路灯
-});
-
-let pendingLightingPromise = Promise.resolve();
-const lastSent = { ...lightSettings.value };
-const pendingChanges = new Map();
-
-// 太原灯板的三路照明低电平点亮，界面开关按实物亮灭来显示
-const lightingBit = (enabled) => enabled ? 0 : 1;
-
-const enqueueLightingUpdate = (key, enabled) => {
-    const change = { key, enabled };
-    pendingChanges.set(key, change);
-    pendingLightingPromise = pendingLightingPromise.then(async () => {
-        // 四个开关共用一帧，不能把上次发送失败的抬杆请求带进下一条照明指令
-        const next = { ...lastSent, [key]: enabled };
-        try {
-            if (!window.socketManager?.sendSandboxLightingControl) {
-                throw new Error('沙盘通信尚未就绪');
-            }
-            await window.socketManager.sendSandboxLightingControl({
-                barrier: next.barrier ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
-                ambient: lightingBit(next.ambient),
-                building: lightingBit(next.building),
-                street: lightingBit(next.street),
-            });
-            lastSent[key] = enabled;
-        } catch (error) {
-            const message = key === 'barrier' ? '发送道闸控制指令失败' : '发送灯光控制指令失败';
-            console.error(message, error);
-            Toast.warning(message);
-        } finally {
-            // 同一开关可能已被再次点击，旧请求完成时不要覆盖新选择
-            if (pendingChanges.get(key) === change) {
-                pendingChanges.delete(key);
-                lightSettings.value[key] = lastSent[key];
-            }
-        }
-    });
-};
+// 四个开关共用一帧，切换菜单时沿用本次运行的状态。
+const { lightSettings, enqueueLightingUpdate } = socketManager.lighting;
 
 // 切换编号时加载该编号的时长
 const onTrafficLightChange = async () => {

@@ -1,3 +1,4 @@
+import { createSandboxLighting } from './sandboxLighting.js';
 import { updateTidalStatus } from './tidalStatus.js';
 /**
  * Socket服务端管理工具
@@ -8,7 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import vehicleBridge from '@/utils/vehicleBridge.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
-import { RECEIVE_MESSAGE_TYPES, MessageTypeUtils, VEHICLE_CONTROL_PROTOCOL, SEND_MESSAGE_TYPES, AVP_PARKING_PROTOCOL, VEHICLE_CAMERA_PROTOCOL, DATA_RECORDING_PROTOCOL, SANDBOX_LIGHTING_PROTOCOL } from '@/constants/messageTypes.js';
+import { RECEIVE_MESSAGE_TYPES, MessageTypeUtils, VEHICLE_CONTROL_PROTOCOL, SEND_MESSAGE_TYPES, AVP_PARKING_PROTOCOL, VEHICLE_CAMERA_PROTOCOL, DATA_RECORDING_PROTOCOL } from '@/constants/messageTypes.js';
 import Toast from '@/utils/toast.js';
 import { createLogger, logger } from '@/utils/logger.js';
 import { debug as plDebug, info as plInfo, warn as plWarn, error as plError } from '@tauri-apps/plugin-log';
@@ -28,6 +29,10 @@ const bytesToHex = (bytes) => Array.from(bytes || [], (b) => b.toString(16).padS
 
 class SocketManager {
     constructor() {
+        this.lighting = createSandboxLighting(
+            values => this.sendSandboxLightingControl(values),
+            message => Toast.warning(message)
+        );
         this.isServerRunning = false;
         this.parallelOverride = new Set(); // Tracks vehicles whose camera was temporarily enabled for Parallel Driving
         this.pendingCameraPromise = Promise.resolve(); // For sequentializing camera toggle commands
@@ -119,7 +124,9 @@ class SocketManager {
             
             // 界面热更新时，后台也可能已经持有连接
             try {
-                this.ensureCarStore()?.setSandboxConnected(await invoke('is_sandbox_connected'));
+                const connected = await invoke('is_sandbox_connected');
+                this.ensureCarStore()?.setSandboxConnected(connected);
+                if (connected) this.lighting.initialize();
             } catch (error) {
                 socketLogger.warn('读取沙盘连接状态失败', error);
             }
@@ -1034,6 +1041,7 @@ class SocketManager {
      */
     handleSandboxConnect(payload) {
         socketLogger.info('沙盘客户端连接', payload);
+        this.lighting.initialize();
         const store = this.ensureCarStore();
         if (store) {
             store.setSandboxConnected(true);

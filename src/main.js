@@ -32,6 +32,11 @@ import { destroyPathRenderer } from '@/components/Scene3D/pathRenderer.js';
 import { videoStreamManager } from '@/utils/videoStreamManager.js';
 import protocolProcessor from '@/utils/protocolProcessor.js';
 
+import { preventPageZoom } from '@/utils/touchGestures.js';
+
+const removeZoomGuard = preventPageZoom(window);
+if (import.meta.hot) import.meta.hot.dispose(removeZoomGuard);
+
 // 将 Toast 暴露到 window 对象供全局使用
 window.Toast = Toast;
 

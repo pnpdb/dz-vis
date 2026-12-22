@@ -34,6 +34,11 @@
 }
 
 
+/* 面板保留单指滚动，双指缩放交给沙盘相机 */
+html, body {
+    touch-action: pan-x pan-y;
+}
+
 #app {
     width: 100%;
     height: 100%;

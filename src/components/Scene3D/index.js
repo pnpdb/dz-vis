@@ -9,6 +9,7 @@ import {
     DirectionalLight,
     HemisphereLight,
     PerspectiveCamera,
+    TOUCH,
     Scene,
     WebGLRenderer,
     Clock,
@@ -62,10 +63,12 @@ import {
     destroyTrafficLightManager,
     isInitialized as isTrafficLightManagerInitialized
 } from './trafficLightManager.js';
+import { bindTouchSelection, bindSceneGestures } from '@/utils/touchGestures.js';
 
 let scene, camera, container, renderer, controls, stats, clock;
 let models = new Map(); // 模型缓存
 let resizeHandler = null;
+let removeSceneTouch = null;
 let isVisible = true;
 let performanceMode = 'auto'; // auto, high, low
 let frameCount = 0;
@@ -178,12 +181,8 @@ const initSceneCore = async () => {
         controls.minDistance = 20;
         controls.maxDistance = 200;
         
-        // 🔧 增强触屏支持（Ubuntu 触屏设备）
-        // TOUCH.ROTATE=0, TOUCH.DOLLY_PAN=1, TOUCH.DOLLY_ROTATE=2
-        controls.touches = {
-            ONE: 0,   // 单指旋转 (TOUCH.ROTATE)
-            TWO: 1    // 双指缩放+平移 (TOUCH.DOLLY_PAN)
-        };
+        controls.touches.ONE = TOUCH.ROTATE;
+        controls.touches.TWO = TOUCH.DOLLY_PAN;
         controls.enableZoom = true;           // 确保缩放功能启用
         controls.zoomSpeed = 1.0;             // 缩放速度
         controls.rotateSpeed = 0.5;           // 旋转速度
@@ -1989,13 +1988,18 @@ const setupMouseEventListeners = () => {
         }
     });
     
-    // 🔧 触屏事件监听在 renderer.domElement (canvas) 上
-    // 避免影响 UI 元素的触屏滚动
-    if (renderer && renderer.domElement) {
-        renderer.domElement.addEventListener('touchstart', onMouseDown, { passive: false });
-        renderer.domElement.addEventListener('touchmove', onMouseMove, { passive: false });
-        renderer.domElement.addEventListener('touchend', onMouseUp, { passive: false });
-    }
+    removeSceneTouch?.();
+    const canvas = renderer.domElement;
+    const stopGestures = bindSceneGestures(window, canvas, controls);
+    const stopSelection = bindTouchSelection(window, canvas, {
+        start: onMouseDown,
+        move: onMouseMove,
+        end: onMouseUp,
+        cancel: () => {
+            if (isMouseDown) clearSelectionPreview();
+        },
+    });
+    removeSceneTouch = () => { stopGestures(); stopSelection(); };
 };
 
 // 鼠标按下事件
@@ -2544,13 +2548,11 @@ export const stopParkingSlotSelectionMode = () => {
     console.log('🅿️ 车位选择模式已停止');
 };
 
-// 停止位姿选择模式
-export const stopPoseSelectionMode = () => {
-    isPoseSelectionMode = false;
+// 取消多指触摸时仅清理本次预览，保留原有选点模式和回调。
+const clearSelectionPreview = () => {
     isMouseDown = false;
     startPosition = null;
     currentPosition = null;
-    poseSelectionCallback = null;
     
     // 清除视觉元素
     if (positionMarker) {
@@ -2582,7 +2584,14 @@ export const stopPoseSelectionMode = () => {
         if (angleLabel.material) angleLabel.material.dispose();
         angleLabel = null;
     }
-    
+};
+
+// 停止位姿选择模式
+export const stopPoseSelectionMode = () => {
+    isPoseSelectionMode = false;
+    poseSelectionCallback = null;
+    clearSelectionPreview();
+
     if (groundPlane) {
         scene.remove(groundPlane);
         groundPlane.geometry.dispose();
@@ -2672,17 +2681,9 @@ export const destroyScene = () => {
         }
     }
     
-    // 清理 canvas 触屏事件
-    if (renderer && renderer.domElement) {
-        try {
-            renderer.domElement.removeEventListener('touchstart', onMouseDown);
-            renderer.domElement.removeEventListener('touchmove', onMouseMove);
-            renderer.domElement.removeEventListener('touchend', onMouseUp);
-        } catch (error) {
-            console.warn('清理触屏事件失败:', error);
-        }
-    }
-    
+    removeSceneTouch?.();
+    removeSceneTouch = null;
+
     // ============================================
     
     // 清理模型和材质

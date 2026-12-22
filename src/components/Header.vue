@@ -185,7 +185,7 @@
                             <el-switch v-model="settings.autoStart" />
                         </el-form-item>
                         <el-form-item label="日志级别">
-                            <el-select 
+                            <el-select v-choice-only
                                 v-model="settings.logLevel" 
                                 placeholder="请选择日志级别" 
                                 style="min-width: 180px;" 

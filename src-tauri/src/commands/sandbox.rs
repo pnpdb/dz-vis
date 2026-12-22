@@ -5,6 +5,16 @@ use crate::protocol_processing::types::SandboxLightingData;
 use crate::database::{VehicleDatabase, UpdateTrafficLightSettingsRequest, CreateOrUpdateSandboxServiceRequest, CreateSandboxCameraRequest, UpdateSandboxCameraRequest};
 use tauri::Manager;
 
+/// 这里只提交换向请求，实际方向由沙盘在全车清场后上报
+#[tauri::command]
+pub async fn send_tidal_direction(app: tauri::AppHandle, direction: u8) -> Result<(), String> {
+    if direction > 1 {
+        return Err("无效的潮汐车道方向".into());
+    }
+    let sandbox = app.state::<SandboxConnectionManager>();
+    socket::SocketServer::send_to_sandbox(&sandbox, 0x2004, &[direction])
+}
+
 /// 发送红绿灯时长到沙盘（0x2002）
 #[tauri::command]
 pub async fn send_sandbox_traffic_light_duration(

@@ -10,6 +10,7 @@ use serde::{Serialize, Deserialize};
 pub struct PathPoint {
     pub x: f64,  // X坐标（米）
     pub y: f64,  // Y坐标（米）
+    pub z: f64,  // 该车道在模型中的离地高度
 }
 
 /// 路径数据（单个路径文件的所有点）
@@ -124,48 +125,19 @@ impl PathLoader {
                 continue;
             }
 
-            // 按逗号分隔
-            let parts: Vec<&str> = line.split(',').collect();
-
-            // 至少需要前两个字段（X和Y坐标）
-            if parts.len() < 2 {
-                warn!(
-                    "路径文件 {} 第 {} 行数据不足: {}",
-                    path_id,
-                    line_num + 1,
-                    line
-                );
-                continue;
+            let mut fields = line.split(',').map(str::trim);
+            let invalid = || format!("路径 {} 第 {} 行坐标无效", path_id, line_num + 1);
+            let mut coordinate = || fields.next().and_then(|s| s.parse::<f64>().ok()).ok_or_else(invalid);
+            let x = coordinate()?;
+            let y = coordinate()?;
+            let z = match fields.next() {
+                Some("") | None => 0.0,
+                Some(s) => s.parse::<f64>().map_err(|_| invalid())?,
+            };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(format!("路径 {} 第 {} 行坐标无效", path_id, line_num + 1));
             }
-
-            // 解析X和Y坐标
-            let x: f64 = match parts[0].trim().parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    warn!(
-                        "路径文件 {} 第 {} 行X坐标解析失败: {}",
-                        path_id,
-                        line_num + 1,
-                        parts[0]
-                    );
-                    continue;
-                }
-            };
-
-            let y: f64 = match parts[1].trim().parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    warn!(
-                        "路径文件 {} 第 {} 行Y坐标解析失败: {}",
-                        path_id,
-                        line_num + 1,
-                        parts[1]
-                    );
-                    continue;
-                }
-            };
-
-            points.push(PathPoint { x, y });
+            points.push(PathPoint { x, y, z });
         }
 
         Ok(PathData { path_id, points })
@@ -181,17 +153,25 @@ impl PathLoader {
     /// 获取多个路径的数据（按顺序合并）
     pub fn get_merged_paths(&self, path_ids: &[u8]) -> Result<Vec<PathPoint>, String> {
         let paths = self.paths.read().unwrap();
-        let mut merged_points = Vec::new();
+        let mut merged_points: Vec<PathPoint> = Vec::new();
 
         for &path_id in path_ids {
-            match paths.get(&path_id) {
-                Some(path_data) => {
-                    merged_points.extend_from_slice(&path_data.points);
+            let path = paths.get(&path_id).ok_or_else(|| format!("缺少路径文件 {}.txt", path_id))?;
+            if path.points.is_empty() {
+                return Err(format!("路径 {} 为空", path_id));
+            }
+            for p in &path.points {
+                if let Some(last) = merged_points.last() {
+                    let gap = (p.x - last.x).hypot(p.y - last.y).hypot(p.z - last.z);
+                    // 太原路点间隔约 1 cm，缺段时不能跨过建筑直接连线
+                    if gap > 0.05 {
+                        return Err(format!("路径 {} 不连续，间距 {:.3} m", path_id, gap));
+                    }
+                    if gap < 1e-6 {
+                        continue;
+                    }
                 }
-                None => {
-                    warn!("[PathLoader] 路径文件 {} 不存在", path_id);
-                    // 继续处理其他路径，不中断
-                }
+                merged_points.push(p.clone());
             }
         }
 
@@ -279,8 +259,9 @@ mod tests {
         let routes_dir = temp_dir.path().to_path_buf();
 
         fs::write(routes_dir.join("1.txt"), "1.0,2.0\n").unwrap();
-        fs::write(routes_dir.join("2.txt"), "3.0,4.0\n").unwrap();
-        fs::write(routes_dir.join("3.txt"), "5.0,6.0\n").unwrap();
+        fs::write(routes_dir.join("2.txt"), "1.0,2.0\n1.01,2.0,0.003\n").unwrap();
+        fs::write(routes_dir.join("3.txt"), "1.02,2.0,0.005\n").unwrap();
+        fs::write(routes_dir.join("4.txt"), "5,6\n").unwrap();
 
         let loader = PathLoader::new(routes_dir);
         loader.preload_all_paths().unwrap();
@@ -291,8 +272,10 @@ mod tests {
         let points = merged.unwrap();
         assert_eq!(points.len(), 3);
         assert!((points[0].x - 1.0).abs() < 0.0001);
-        assert!((points[1].x - 3.0).abs() < 0.0001);
-        assert!((points[2].x - 5.0).abs() < 0.0001);
+        assert!((points[1].z - 0.003).abs() < 0.0001);
+        assert!((points[2].x - 1.02).abs() < 0.0001);
+        assert!(loader.get_merged_paths(&[1, 4]).is_err());
+        assert!(loader.get_merged_paths(&[1, 99, 2]).is_err());
     }
 }
 

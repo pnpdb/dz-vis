@@ -35,7 +35,7 @@ impl GStreamerStreamer {
         // 停止旧流（如果存在）
         self.stop_stream(camera_id).await;
 
-        log::info!("启动 GStreamer MJPEG 流: camera_id={}, rtsp_url={}", camera_id, rtsp_url);
+        log::info!("启动 GStreamer MJPEG 流: camera_id={}", camera_id);
 
         // 创建广播通道（容量 10 个 JPEG 帧，降低延迟）
         // 较小的缓冲区可以减少端到端延迟
@@ -47,24 +47,22 @@ impl GStreamerStreamer {
             broadcasters.insert(camera_id, tx.clone());
         }
 
-        // 构建 GStreamer pipeline（优化性能和延迟）
-        // rtspsrc → rtph264depay → avdec_h264 → videoscale → videoconvert → jpegenc → appsink
-        // 只使用通用兼容的参数
-        let pipeline_str = format!(
-            "rtspsrc location={} protocols=tcp latency=0 buffer-mode=0 ! \
-             rtph264depay ! \
-             avdec_h264 max-threads=2 ! \
+        // 沙盘相机主码流使用 H.264，只接入对应的视频 RTP
+        let pipeline = gst::parse::launch(
+            "rtspsrc name=source protocols=tcp latency=0 buffer-mode=0 ! \
+             application/x-rtp,media=video,encoding-name=H264 ! \
+             rtph264depay ! avdec_h264 max-threads=2 ! \
              videoscale ! video/x-raw,width=640,height=480 ! \
              videoconvert ! \
              jpegenc quality=80 ! \
              appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false",
-            rtsp_url
-        );
-
-        let pipeline = gst::parse::launch(&pipeline_str)
+        )
             .context("创建 GStreamer pipeline 失败")?
             .dynamic_cast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("无法转换为 Pipeline"))?;
+
+        let source = pipeline.by_name("source").context("无法找到 RTSP 源")?;
+        source.set_property("location", &rtsp_url);
 
         // 获取 appsink
         let appsink = pipeline

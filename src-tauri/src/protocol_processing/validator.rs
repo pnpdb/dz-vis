@@ -108,6 +108,7 @@ impl ProtocolValidator {
             ParsedProtocolData::VehicleCameraToggle(toggle) => self.validate_vehicle_camera_toggle(toggle),
             ParsedProtocolData::SandboxLighting(lighting) => self.validate_sandbox_lighting(lighting),
             ParsedProtocolData::SandboxTrafficLightStatus(status) => self.validate_sandbox_traffic_light_status(status),
+            ParsedProtocolData::SandboxGateStatus(mask) => validate_gate_mask(*mask),
         }
     }
 
@@ -152,11 +153,11 @@ impl ProtocolValidator {
 
     fn validate_sandbox_traffic_light_status(&self, status: &SandboxTrafficLightStatusData) -> Result<(), ProtocolError> {
         for light in &status.lights {
-            if !matches!(light.color, 1 | 2 | 3) {
+            if light.color > 3 {
                 return Err(ProtocolError::ValidationError {
                     field: format!("light_color_{}", light.index),
                     value: light.color as f64,
-                    min: 1.0,
+                    min: 0.0,
                     max: 3.0,
                 });
             }
@@ -598,6 +599,9 @@ mod tests {
             speed: 0.5,
             position_x: 10.0,
             position_y: 20.0,
+            position_z: 0.0,
+            quaternion: Quaternion { w: 1.0, ..Default::default() },
+            pitch: 0.0,
             orientation: 90.0,
             battery: 80.0,
             gear: GearPosition::DriveLevel(1),
@@ -625,6 +629,9 @@ mod tests {
             speed: 2.0, // 超出范围
             position_x: 10.0,
             position_y: 20.0,
+            position_z: 0.0,
+            quaternion: Quaternion { w: 1.0, ..Default::default() },
+            pitch: 0.0,
             orientation: 90.0,
             battery: 80.0,
             gear: GearPosition::DriveLevel(1),
@@ -652,6 +659,9 @@ mod tests {
             speed: 0.5,
             position_x: 10.0,
             position_y: 20.0,
+            position_z: 0.0,
+            quaternion: Quaternion { w: 1.0, ..Default::default() },
+            pitch: 0.0,
             orientation: 90.0,
             battery: 80.0,
             gear: GearPosition::DriveLevel(1),
@@ -670,6 +680,9 @@ mod tests {
             speed: 2.0, // 无效
             position_x: 10.0,
             position_y: 20.0,
+            position_z: 0.0,
+            quaternion: Quaternion { w: 1.0, ..Default::default() },
+            pitch: 0.0,
             orientation: 90.0,
             battery: 80.0,
             gear: GearPosition::DriveLevel(1),

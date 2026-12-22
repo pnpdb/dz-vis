@@ -144,7 +144,7 @@
                     <el-input v-model="formData.ip_address" placeholder="如: 192.168.1.100" />
                 </el-form-item>
                 <el-form-item label="雷达类型" prop="lidar_type">
-                    <el-select 
+                    <el-select v-choice-only
                         v-model="formData.lidar_type" 
                         placeholder="请选择激光雷达类型"
                         style="width: 100%"

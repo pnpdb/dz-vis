@@ -246,6 +246,31 @@ pub async fn get_socket_server_status(app: tauri::AppHandle) -> Result<serde_jso
 }
 
 /// 发送出租车订单给指定车辆
+static RECENT_ORDERS: parking_lot::Mutex<std::collections::VecDeque<(String, Vec<u8>)>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+// 车端帧只含车号和坐标，订单号必须在入队之前去重
+fn queue_taxi_once(
+    recent: &parking_lot::Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
+    id: &str,
+    payload: &[u8],
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut orders = recent.lock();
+    if let Some((_, previous)) = orders.iter().find(|(key, _)| key == id) {
+        if previous != payload {
+            return Err("订单号已被其他行程使用".to_string());
+        }
+        return Ok(false);
+    }
+    send()?;
+    if orders.len() >= 256 {
+        orders.pop_front();
+    }
+    orders.push_back((id.to_owned(), payload.to_vec()));
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn send_taxi_order_to_vehicle(
     app: tauri::AppHandle,
@@ -285,12 +310,10 @@ pub async fn send_taxi_order_to_vehicle(
         end_z,
     });
 
-    // 3. 发送消息给指定车辆
-    let success =
+    let queued = queue_taxi_once(&RECENT_ORDERS, &order_id, &order_payload, || {
         socket::SocketServer::send_to_vehicle(&connections, vehicle_id_i32, 0x1003, &order_payload)
-            .is_ok();
-
-    if success {
+    })?;
+    if queued {
         // 4. 发送成功后保存到数据库
         match db
             .save_taxi_order(&order_id, vehicle_id_i32, start_x, start_y, start_z, end_x, end_y, end_z)
@@ -319,7 +342,8 @@ pub async fn send_taxi_order_to_vehicle(
             }
         }
     } else {
-        Err(format!("发送出租车订单给车辆{}失败", vehicle_id))
+        info!("忽略重复派单 {} 车辆 {}", order_id, vehicle_id);
+        Ok(format!("已向{}号车发送过此订单", vehicle_id))
     }
 }
 
@@ -712,3 +736,18 @@ pub async fn batch_broadcast_to_vehicles(
 }
 
 // 其余命令维持原样。
+
+#[cfg(test)]
+mod taxi_tests {
+    use super::queue_taxi_once;
+
+    #[test]
+    fn only_successful_sends_are_deduplicated() {
+        let recent = parking_lot::Mutex::default();
+        assert!(queue_taxi_once(&recent, "a", &[1], || Err("offline".into())).is_err());
+        assert_eq!(queue_taxi_once(&recent, "a", &[1], || Ok(())), Ok(true));
+        assert_eq!(queue_taxi_once(&recent, "a", &[1], || panic!()), Ok(false));
+        assert!(queue_taxi_once(&recent, "a", &[2], || panic!()).is_err());
+        assert_eq!(queue_taxi_once(&recent, "b", &[1], || Ok(())), Ok(true));
+    }
+}

@@ -3,19 +3,12 @@ import { VehicleConnectionAPI } from '@/utils/vehicleAPI.js';
 import { normalizeVehicleList, parseVehicleId, compareVehicleId } from '@/utils/vehicleTypes.js';
 import { vehicleToModelCoordinates, applyOffsetToReceived, getSandboxBounds, getCoordinateOffset } from '@/utils/coordinateTransform.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
-import { throttle } from '@/utils/throttle.js';
 import { deepClone } from '@/utils/stateManager.js';
 import { validateVehicleInfo } from '@/utils/validation.js';
 import { removeTaxiMarkersForVehicle, removeVehicle } from '@/components/Scene3D/index.js';
 import { removePath } from '@/components/Scene3D/pathRenderer.js';
 
 const filePath = localStorage.getItem('filePath') || '';
-
-// 性能优化：为高频事件创建节流函数
-// 优化：50Hz数据(20ms间隔)，节流改为30ms，避免延迟累积
-const throttledVehicleStateUpdate = throttle((data) => {
-    eventBus.emit(EVENTS.VEHICLE_STATE_UPDATED, data);
-}, 30); // 每30ms最多触发一次（约33Hz）
 
 // 🧹 定期清理任务：防止内存泄漏
 let cleanupInterval = null;
@@ -83,6 +76,9 @@ export const useCarStore = defineStore('car', {
         // 打车状态管理：存储正在打车的车辆信息
         // Map<vehicleId, { startCoords: {x, z}, endCoords: {x, z}, orderId: string }>
         activeTaxiRides: new Map(),
+        taxiSubmitting: false,
+        dispatchingVehicleId: null,
+        parkingRequests: new Set(),
         
         // 沙盘连接状态
         sandboxConnected: false,
@@ -204,6 +200,8 @@ export const useCarStore = defineStore('car', {
             
             // 离线时清理相关状态
             if (!isOnline) {
+                state.state.timestamp = null;
+                state.state.speed = 0;
                 state.parking.slotId = 0;
                 state.camera.isActive = false;
                 // 清理导航状态
@@ -317,7 +315,8 @@ export const useCarStore = defineStore('car', {
             const modelPosition = {
                 x: modelCoords.x,
                 z: modelCoords.z,  // 车辆的Y对应模型的Z
-                elevationZ: offsetPosition.z ?? 0,  // 协议 Z 坐标（高程，用于模型 Y 偏移）
+                elevationZ: offsetPosition.z ?? 0,
+                multiLidar: this.carList.find(car => car.vehicleId === vehicleId)?.lidarType?.startsWith('multi') ?? false,
             };
             
             // // 🔍 调试：打印坐标转换全链路（每辆车每2秒最多打印一次）
@@ -335,9 +334,8 @@ export const useCarStore = defineStore('car', {
             //     console.log(`   3️⃣ 模型坐标:     x=${modelPosition.x.toFixed(4)}, z=${modelPosition.z.toFixed(4)}, elevZ=${modelPosition.elevationZ.toFixed(4)}`);
             // }
             
-            // 触发车辆状态更新事件（用于3D模型位置更新，传递模型坐标系）
-            // 使用节流避免高频更新影响性能（每秒2次变为每秒最多20次）
-            throttledVehicleStateUpdate({
+            // vehicleManager 每帧按车号合并最新位姿，避免多辆车共用一个节流窗口
+            eventBus.emit(EVENTS.VEHICLE_STATE_UPDATED, {
                 vehicleId,
                 position: modelPosition,  // 模型坐标系
                 orientation: vehicleInfo.orientation ?? state.state.orientation,
@@ -648,6 +646,7 @@ export const useCarStore = defineStore('car', {
             // 遍历所有车辆
             for (const [vehicleId, state] of this.vehicles.entries()) {
                 // 必须在线
+                if (this.parkingRequests.has(vehicleId)) continue;
                 if (!state.connection.isOnline) {
                     console.log(`🚫 车辆${vehicleId}离线，跳过`);
                     continue;
@@ -659,6 +658,9 @@ export const useCarStore = defineStore('car', {
                     continue;
                 }
                 
+                // 指令发出到车端上报接客状态之间，还有几帧会显示空闲
+                const ride = this.getActiveTaxiRide(vehicleId);
+                if (ride && Date.now() - ride.timestamp < 5000) continue;
                 const navCode = state.state.navigation.code;
                 
                 // 导航状态必须为1（待命）或2（空闲）

@@ -3,11 +3,7 @@ use crate::gstreamer_streamer::{get_global_streamer, init_global_streamer};
 /// 启动 GStreamer MJPEG 流
 #[tauri::command]
 pub async fn start_gstreamer_stream(camera_id: u32, rtsp_url: String) -> Result<(), String> {
-    log::info!(
-        "收到启动 GStreamer 流请求: camera_id={}, rtsp_url={}",
-        camera_id,
-        rtsp_url
-    );
+    log::info!("收到启动 GStreamer 流请求: camera_id={}", camera_id);
 
     // 确保全局流管理器已初始化
     if let Err(e) = init_global_streamer().await {

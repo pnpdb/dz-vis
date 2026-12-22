@@ -52,32 +52,36 @@ router.beforeEach(async (to, from, next) => {
     const carStore = useCarStore()
 
     if (to.name === 'ParallelDriving') {
-      const sandboxOk = window.socketManager?.isSandboxConnected?.()
-      if (!sandboxOk) {
-        Toast.warning('沙盘服务离线')
-        return next(false)
-      }
-
-      const vehicleId = Number(to.query.vehicleId || window?.socketManager?.getSelectedVehicleId?.() || 0)
-      if (!vehicleId) {
+      const vehicleId = Number(to.query.vehicleId || carStore.selectedCarId)
+      if (!Number.isInteger(vehicleId) || vehicleId < 1 || vehicleId > 255) {
         Toast.warning('车辆离线')
         return next(false)
       }
 
-      const vehicleOnline = window.socketManager?.isVehicleConnected?.(vehicleId)
+      const vehicleOnline = carStore.isVehicleOnline(vehicleId)
       if (!vehicleOnline) {
         Toast.warning(`车辆${vehicleId}离线`)
         return next(false)
       }
 
       try {
+        const connected = await invoke('is_sandbox_connected')
+        carStore.setSandboxConnected(connected)
+        if (!connected) {
+          Toast.warning('沙盘服务离线')
+          return next(false)
+        }
+        if (!carStore.isVehicleOnline(vehicleId)) {
+          Toast.warning(`车辆${vehicleId}离线`)
+          return next(false)
+        }
         await invoke('send_sandbox_control', { vehicleId })
       } catch (error) {
         Toast.warning(`发送进入平行驾驶指令失败: ${error}`)
         return next(false)
       }
 
-      window.socketManager.setVehicleReady?.(vehicleId, true)
+      carStore.setVehicleReady(vehicleId, true)
 
       if (!carStore.isManualCameraEnabled(vehicleId)) {
         try {

@@ -4,10 +4,11 @@ import {
     OrbitControls,
 } from 'three/examples/jsm/Addons.js';
 import {
-    AmbientLight,
     CubeTextureLoader,
     DirectionalLight,
     HemisphereLight,
+    MOUSE,
+    TOUCH,
     PerspectiveCamera,
     Scene,
     WebGLRenderer,
@@ -29,6 +30,7 @@ import {
     MeshBasicMaterial,
     Mesh,
     PlaneGeometry,
+    Plane,
     DoubleSide,
     TextureLoader,
     SpriteMaterial,
@@ -40,10 +42,12 @@ import {
     ACESFilmicToneMapping,
     SRGBColorSpace,
 } from 'three';
+import { info as logInfo } from '@tauri-apps/plugin-log';
+import { prepareSandboxRendering } from './sandboxRendering.js';
 import Stats from 'three/examples/jsm/libs/stats.module.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
-import { updateSandboxBounds, modelToVehicleCoordinates } from '@/utils/coordinateTransform.js';
-import { warn as plWarn } from '@tauri-apps/plugin-log';
+import { LOGICAL_DIMENSIONS, updateSandboxBounds, mapPoint, modelToVehicleCoordinates } from '@/utils/coordinateTransform.js';
+import { SANDBOX_MODEL_URL, SANDBOX_SCENE_SCALE, getSandboxReferences } from './sandboxModel.js';
 import { 
     initVehicleManager, 
     addVehicle as addVehicleToScene, 
@@ -52,7 +56,6 @@ import {
     clearAllVehicles,
     getAllVehicleIds,
     hasVehicle,
-    clearSandboxCache as clearVehicleManagerSandboxCache,
     calculateVehicleElevation
 } from './vehicleManager.js';
 import { 
@@ -66,11 +69,14 @@ import {
     destroyTrafficLightManager,
     isInitialized as isTrafficLightManagerInitialized
 } from './trafficLightManager.js';
+import { animateGates, destroyGateManager, initGateManager } from './gateManager.js';
+import { bindTouchSelection, bindSceneGestures } from '@/utils/touchGestures.js';
 
 let scene, camera, container, renderer, controls, stats, clock;
+let removeTouchSelection = null;
 let models = new Map(); // 模型缓存
 let resizeHandler = null;
-let isVisible = true;
+let isVisible = typeof document === 'undefined' || !document.hidden;
 let performanceMode = 'auto'; // auto, high, low
 let frameCount = 0;
 let lastFPSCheck = 0;
@@ -158,8 +164,8 @@ const initSceneCore = async () => {
         camera = new PerspectiveCamera(
             21,
             container.clientWidth / container.clientHeight,
-            0.1,    // near: 从 1 改为 0.1，增加深度缓冲区精度
-            1000    // far
+            // 缩放距离为 20 到 200，缩小裁剪范围给桥面和标线留足深度精度
+            3, 300
         );
         camera.position.set(0, 40, 50);
         camera.lookAt(0, 0, 0);
@@ -174,21 +180,18 @@ const initSceneCore = async () => {
         await new Promise(resolve => setTimeout(resolve, 0));
         
         controls = new OrbitControls(camera, container);
+        controls.touches.ONE = TOUCH.ROTATE;
+        controls.touches.TWO = TOUCH.DOLLY_PAN;
         controls.enableDamping = true;
         controls.dampingFactor = 0.05;
-        controls.enablePan = false;
+        controls.enablePan = true;
+        controls.mouseButtons.MIDDLE = MOUSE.PAN;
+        controls.mouseButtons.RIGHT = null;
         controls.minPolarAngle = 0;
         controls.maxPolarAngle = Math.PI / 2;
         controls.minDistance = 20;
         controls.maxDistance = 200;
         
-        // 🔧 增强触屏支持（Ubuntu 触屏设备）
-        // TOUCH.ROTATE=0, TOUCH.DOLLY_PAN=1, TOUCH.DOLLY_ROTATE=2
-        controls.touches = {
-            ONE: 0,   // 单指旋转 (TOUCH.ROTATE)
-            TWO: 1    // 双指缩放+平移 (TOUCH.DOLLY_PAN)
-        };
-        controls.enableZoom = true;           // 确保缩放功能启用
         controls.zoomSpeed = 1.0;             // 缩放速度
         controls.rotateSpeed = 0.5;           // 旋转速度
 
@@ -202,7 +205,6 @@ const initSceneCore = async () => {
             powerPreference: "high-performance",
             stencil: false,
             depth: true,
-            logarithmicDepthBuffer: true,  // 启用对数深度缓冲，解决 Z-fighting（闪烁）问题
             preserveDrawingBuffer: false,
             failIfMajorPerformanceCaveat: false // 允许软件渲染
         });
@@ -213,14 +215,8 @@ const initSceneCore = async () => {
         renderer.sortObjects = false; // 禁用对象排序以提升性能
         renderer.outputColorSpace = SRGBColorSpace;
         
-        // 🎨 色调映射（Tone Mapping）- 模拟烘焙效果
         renderer.toneMapping = ACESFilmicToneMapping;
-        renderer.toneMappingExposure = 0.6; // 曝光度（降低以避免过曝发白）
-        
-        // 物理光照
-        renderer.useLegacyLights = false; // 使用物理光照模式（Three.js r155+）
-        
-        console.log('✨ 渲染器优化: 色调映射(ACES)、曝光度0.8、物理光照已启用');
+        renderer.toneMappingExposure = 1.0;
         
         // WebGL状态同步
         const gl = renderer.getContext();
@@ -287,12 +283,12 @@ const initSceneCore = async () => {
         eventBus.emit(EVENTS.SCENE3D_PROGRESS, 70);
         await new Promise(resolve => setTimeout(resolve, 0));
         
-        // 智能渲染循环
+        let sampledSeconds = 0;
+        isPaused = false;
+        // 所有恢复入口共用一个 RAF，切换窗口时不会叠加渲染循环
         animate = (currentTime = performance.now()) => {
-            if (!shouldRender) {
-                rafId = requestAnimationFrame(animate);
-                return;
-            }
+            rafId = null;
+            if (!shouldRender || !isVisible || isPaused) return;
 
             if (!renderer || !scene || !camera) {
                 lastRenderTime = currentTime;
@@ -301,7 +297,7 @@ const initSceneCore = async () => {
                 return;
             }
 
-            if (currentTime - lastRenderTime < frameInterval) {
+            if (currentTime - lastRenderTime < frameInterval - 0.5) {
                 rafId = requestAnimationFrame(animate);
                 return;
             }
@@ -309,6 +305,7 @@ const initSceneCore = async () => {
             frameCount++;
             lastRenderTime = currentTime;
 
+            animateGates(currentTime);
             renderer.render(scene, camera);
 
             controls.update();
@@ -333,6 +330,13 @@ const initSceneCore = async () => {
                 eventBus.emit(EVENTS.FPS_UPDATE, {
                     fps: currentFPS,
                 });
+
+                // 跳过初次编译着色器的两秒，开发版只采集五次
+                if (import.meta.env.DEV && models.has('sandbox') && ++sampledSeconds > 2 && sampledSeconds <= 7) {
+                    const { calls, triangles } = renderer.info.render;
+                    const { width, height } = renderer.domElement;
+                    logInfo(`[TY-Render] depth=standard fps=${currentFPS} calls=${calls} triangles=${triangles} size=${width}x${height}`).catch(() => {});
+                }
 
                 if (performanceMode === 'auto') {
                     if (currentFPS < 15 && !isPerformanceAdjusting) {
@@ -361,10 +365,10 @@ const initSceneCore = async () => {
                 }
             }
 
-            rafId = requestAnimationFrame(animate);
+            scheduleRender();
         };
 
-        rafId = requestAnimationFrame(animate);
+        scheduleRender();
 
         // 步骤7：设置光照 (80%)
         eventBus.emit(EVENTS.SCENE3D_PROGRESS, 80);
@@ -524,97 +528,12 @@ const initSceneCore = async () => {
                 },
                 testGroundHeight: () => {
                     const sandbox = models.get('sandbox');
-                    if (!sandbox) {
-                        console.error('沙盘模型未找到');
-                        return null;
-                    }
-                    
-                    console.log('🔍 测试地面高度 - 查找 Standardmaterial206');
-                    console.log('=' .repeat(80));
-                    
-                    let foundGroundMesh = null;
-                    let allGroundCandidates = [];
-                    
-                    // 遍历所有网格
-                    sandbox.traverse((child) => {
-                        if (child.isMesh) {
-                            const name = child.name || '(unnamed)';
-                            
-                            // 检查是否包含 Standardmaterial206
-                            if (name.includes('Standardmaterial206')) {
-                                const meshBox = new Box3().setFromObject(child);
-                                const meshSize = new Vector3();
-                                meshBox.getSize(meshSize);
-                                const worldPos = child.getWorldPosition(new Vector3());
-                                
-                                const info = {
-                                    name: name,
-                                    localPosition: { ...child.position },
-                                    worldPosition: { x: worldPos.x, y: worldPos.y, z: worldPos.z },
-                                    size: { x: meshSize.x, y: meshSize.y, z: meshSize.z },
-                                    bounds: {
-                                        min: { x: meshBox.min.x, y: meshBox.min.y, z: meshBox.min.z },
-                                        max: { x: meshBox.max.x, y: meshBox.max.y, z: meshBox.max.z }
-                                    },
-                                    area: meshSize.x * meshSize.z
-                                };
-                                
-                                allGroundCandidates.push(info);
-                                
-                                if (!foundGroundMesh || info.area > foundGroundMesh.area) {
-                                    foundGroundMesh = info;
-                                }
-                            }
-                        }
-                    });
-                    
-                    if (allGroundCandidates.length === 0) {
-                        console.log('未找到包含 "Standardmaterial206" 的网格');
-                        console.log('');
-                        console.log('🔍 尝试列出所有网格名称:');
-                        sandbox.traverse((child) => {
-                            if (child.isMesh && child.name) {
-                                console.log(`  - ${child.name}`);
-                            }
-                        });
-                    } else {
-                        console.log(`找到 ${allGroundCandidates.length} 个匹配的地面网格\n`);
-                        
-                        allGroundCandidates.forEach((info, idx) => {
-                            console.log(`[${idx + 1}] ${info.name}`);
-                            console.log(`  局部坐标: X=${info.localPosition.x.toFixed(4)} Y=${info.localPosition.y.toFixed(4)} Z=${info.localPosition.z.toFixed(4)}`);
-                            console.log(`  🌍 世界坐标: X=${info.worldPosition.x.toFixed(4)} Y=${info.worldPosition.y.toFixed(4)} Z=${info.worldPosition.z.toFixed(4)}`);
-                            console.log(`  📐 尺寸: X=${info.size.x.toFixed(3)} Y=${info.size.y.toFixed(3)} Z=${info.size.z.toFixed(3)}`);
-                            console.log(`  📦 Y范围: ${info.bounds.min.y.toFixed(4)} ~ ${info.bounds.max.y.toFixed(4)}`);
-                            console.log(`  📏 面积: ${info.area.toFixed(3)}`);
-                            console.log('');
-                        });
-                        
-                        if (foundGroundMesh) {
-                            // 计算地面顶部在沙盘局部坐标系中的Y值
-                            const worldTopPoint = new Vector3(
-                                (foundGroundMesh.bounds.min.x + foundGroundMesh.bounds.max.x) / 2,
-                                foundGroundMesh.bounds.max.y,
-                                (foundGroundMesh.bounds.min.z + foundGroundMesh.bounds.max.z) / 2
-                            );
-                            const localTopPoint = sandbox.worldToLocal(worldTopPoint.clone());
-                            
-                            console.log('=' .repeat(80));
-                            console.log('🎯 选定的地面网格 (面积最大):');
-                            console.log(`  名称: ${foundGroundMesh.name}`);
-                            console.log(`  🌍 世界坐标 - 地面高度(Y max): ${foundGroundMesh.bounds.max.y.toFixed(4)}`);
-                            console.log(`  🌍 世界坐标 - 地面底部(Y min): ${foundGroundMesh.bounds.min.y.toFixed(4)}`);
-                            console.log(`  沙盘局部坐标 - 地面高度(Y): ${localTopPoint.y.toFixed(4)} ⭐`);
-                            console.log('=' .repeat(80));
-                            console.log('');
-                            console.log('💡 提示: 施工标记、车辆等应使用沙盘局部坐标 (Y ≈ ' + localTopPoint.y.toFixed(2) + ')');
-                            console.log('   可以使用 getRoadSurfaceY() 获取缓存的局部坐标');
-                            
-                            return foundGroundMesh;
-                        }
-                    }
-                    
-                    return null;
+                    if (!sandbox) return null;
+
+                    const { roadBounds, roadMesh } = getSandboxReferences(sandbox);
+                    const localY = roadBounds.max.y;
+                    const worldY = sandbox.localToWorld(new Vector3(0, localY, 0)).y;
+                    return { mesh: roadMesh.name, localY, worldY };
                 },
                 getSandboxDimensionsInfo: () => {
                     return getSandboxDimensionsInfo();
@@ -622,12 +541,12 @@ const initSceneCore = async () => {
             };
             console.log('🔧 调试工具已挂载到 window.__scene3d__');
             console.log('💡 快速调试命令:');
-            console.log('  - window.__scene3d__.testGroundHeight() // 🆕 测试地面高度 (查找 Standardmaterial206)');
+            console.log('  - window.__scene3d__.testGroundHeight() // 🆕 查看太原路面基准');
             console.log('  - window.__scene3d__.getSandboxDimensionsInfo() // 查看沙盘尺寸信息');
             console.log('  - window.__scene3d__.logAlignmentInfo() // 查看沙盘和小车对齐信息');
             console.log('  - window.__scene3d__.analyzeSandboxMeshes() // 分析沙盘网格尺寸（找出尺寸差异原因）');
             console.log('  - window.__scene3d__.adjustCarPosition(0, Y, 0) // 微调小车Y位置');
-            console.log('  - window.__scene3d__.adjustSandboxScale(4.5) // 调整沙盘缩放');
+            console.log('  - window.__scene3d__.adjustSandboxScale(4) // 调整沙盘缩放');
         }
         
         // 基础场景已完成，可以开始交互（即使模型未加载完）
@@ -642,12 +561,8 @@ const initSceneCore = async () => {
 
 // 设置光照系统
 const setupLighting = () => {
-    // 🌐 半球光 - 模拟天空和地面的环境光
-    const hemisphereLight = new HemisphereLight(
-        0xddeeff,  // 天空颜色（淡蓝色）
-        0x332222,  // 地面颜色（深灰棕色）
-        0.4        // 强度（降低以避免路面发白）
-    );
+    // 中性环境补光，保留 GLB 贴图本身的色彩。
+    const hemisphereLight = new HemisphereLight(0xffffff, 0x9e9e9e, 0.9);
     hemisphereLight.name = 'HemisphereLight';
     hemisphereLight.position.set(0, 50, 0);
     lightsGroup.add(hemisphereLight);
@@ -660,7 +575,7 @@ const setupLighting = () => {
     lightsGroup.add(directionalLight);
 
     // 💡 补充平行光 - 提亮阴影区域
-    const fillLight = new DirectionalLight(0x87ceeb, 0.4);
+    const fillLight = new DirectionalLight(0xffffff, 0.65);
     fillLight.position.set(-10, 10, -10);
     fillLight.name = 'FillLight';
     lightsGroup.add(fillLight);
@@ -671,7 +586,6 @@ const setupLighting = () => {
     backLight.name = 'BackLight';
     lightsGroup.add(backLight);
 
-    console.log('💡 光照系统已设置: 半球光 + 三点光照（总强度: 4.8）');
 };
 
 // 模型动画更新
@@ -694,29 +608,8 @@ const loadEnvironment = () => {
     cubeTextureLoader.load(
         ['px.png', 'nx.png', 'py.png', 'ny.png', 'pz.png', 'nz.png'],
         (texture) => {
-            // 设置为场景的环境贴图（影响材质的反射和照明）
+            texture.colorSpace = SRGBColorSpace;
             scene.environment = texture;
-            
-            // 可选：设置为场景背景（如果想显示天空盒）
-            // scene.background = texture;
-            
-            // 遍历所有已加载的模型，为材质添加环境反射
-            models.forEach((model, name) => {
-                model.traverse((child) => {
-                    if (child.isMesh && child.material) {
-                        const material = child.material;
-                        
-                        // 为PBR材质设置环境贴图强度
-                        if (material.isMeshStandardMaterial || material.isMeshPhysicalMaterial) {
-                            material.envMap = texture;
-                            material.envMapIntensity = 0.3; // 环境反射强度（大幅降低避免路面发白）
-                            material.needsUpdate = true;
-                        }
-                    }
-                });
-            });
-            
-            console.log('环境球（Skybox）加载成功，材质反射已启用');
         },
         undefined,
         (error) => {
@@ -776,10 +669,8 @@ const loadModelsWithProgress = async () => {
         return new Promise((resolve) => {
             setTimeout(() => {
                 console.info('开始加载沙盘模型');
-                loadModelAsync(loader, '/models/sandbox-dz-mr.glb', 'sandbox', {
-                    scale: 4.5,  // Blender重新导出后模型已是米单位（节点内含scale=0.001），与旧模型一致
-                    position: [0, 0, 0],  // 初始位置，稍后会自动调整让底座贴地
-                    processMaterial: true,
+                loadModelAsync(loader, SANDBOX_MODEL_URL, 'sandbox', {
+                    scale: SANDBOX_SCENE_SCALE,
                     priority: 'low',
                     enableLOD: false
                 }, (progress) => {
@@ -792,10 +683,8 @@ const loadModelsWithProgress = async () => {
                     // 获取加载的沙盘模型并计算尺寸
                     const sandboxModel = models.get('sandbox');
                     if (sandboxModel) {
-                        // 重要：立即计算沙盘尺寸并更新坐标转换包围盒
-                        console.log('🔍 开始计算沙盘尺寸并更新坐标转换...');
-                        calculateSandboxDimensions(sandboxModel);
-                        
+                        alignSandbox(sandboxModel, scene, '异步加载');
+
                         // 初始化路径渲染器（现在沙盘模型已加载）
                         initPathRenderer(scene, sandboxModel);
                         console.log('路径渲染器已初始化（使用沙盘模型）');
@@ -807,13 +696,6 @@ const loadModelsWithProgress = async () => {
                         //     }).catch(err => console.warn('测试路径绘制跳过:', err));
                         // }, 1000);
                         
-                        // 初始化红绿灯管理器
-                        const trafficLightInitSuccess = initTrafficLightManager(sandboxModel);
-                        if (trafficLightInitSuccess) {
-                            console.log('红绿灯管理器已初始化');
-                        } else {
-                            console.warn('红绿灯管理器初始化失败');
-                        }
                         
                         // 🔍 添加详细的模型调试信息
                         console.log('🔍 沙盘模型调试信息:');
@@ -837,12 +719,6 @@ const loadModelsWithProgress = async () => {
                         });
                         console.log('  - 网格数量:', meshCount);
                         
-                        // 🎯 对齐沙盘模型
-                        alignSandbox(sandboxModel, scene, '异步加载');
-                        
-                        // 清除地面高度缓存（强制重新计算新沙盘的地面高度）
-                        clearRoadSurfaceCache();
-                        clearVehicleManagerSandboxCache();
                     } else {
                         console.error('无法从models中获取沙盘模型！');
                     }
@@ -891,10 +767,8 @@ const loadModels = () => {
 
     // 延迟加载大模型，给界面更多响应时间
     setTimeout(() => {
-        loadModel(loader, '/models/sandbox-dz-mr.glb', 'sandbox', {
-            scale: 4.5,  // 与异步加载保持一致（Blender导出为米单位）
-            position: [0, 0, 0],  // 初始位置，稍后会自动调整让底座贴地
-            processMaterial: true,
+        loadModel(loader, SANDBOX_MODEL_URL, 'sandbox', {
+            scale: SANDBOX_SCENE_SCALE,
             priority: 'low',
             enableLOD: false // 暂时禁用LOD避免顶点缓冲区错误
         });
@@ -954,6 +828,7 @@ const processModelAsync = async (gltf, key, options, resolve, reject) => {
         }
         
         // 步骤3：几何体优化（分批处理，更小的批次）
+        if (key === 'sandbox') prepareSandboxRendering(model, gltf.animations);
         await optimizeGeometryAsyncNonBlocking(model);
         
         // 步骤4：LOD处理（如果启用）
@@ -969,6 +844,10 @@ const processModelAsync = async (gltf, key, options, resolve, reject) => {
         // 步骤5：添加到场景（非阻塞）
         await new Promise(resolveStep => {
             setTimeout(() => {
+                if (key === 'sandbox') {
+                    initTrafficLightManager(model);
+                    initGateManager(model, gltf.animations);
+                }
                 models.set(key, model);
                 modelsGroup.add(model);
                 console.log(`模型 ${key} 已添加到场景`);
@@ -996,9 +875,9 @@ const optimizeGeometryAsyncNonBlocking = async (model) => {
         
         console.log(`开始优化 ${meshes.length} 个网格，使用非阻塞模式`);
         
-        // 每批只处理1个网格，并且给更多时间给主线程
+        // 分批设置纹理，避免每个网格都等待一帧
         const processBatch = async (startIndex) => {
-            const batchSize = 1; // 减少到每次只处理1个
+            const batchSize = 32;
             const endIndex = Math.min(startIndex + batchSize, meshes.length);
             
             for (let i = startIndex; i < endIndex; i++) {
@@ -1144,6 +1023,7 @@ const loadModel = (loader, url, key, options = {}) => {
             }
             
             // 几何体优化
+            if (key === 'sandbox') prepareSandboxRendering(model, gltf.animations);
             optimizeGeometry(model);
             
             // LOD 处理（暂时禁用）
@@ -1151,6 +1031,10 @@ const loadModel = (loader, url, key, options = {}) => {
                 model = createLODModel(model, key);
             }
             
+            if (key === 'sandbox') {
+                initTrafficLightManager(model);
+                initGateManager(model, gltf.animations);
+            }
             // 缓存模型
             models.set(key, model);
             modelsGroup.add(model);
@@ -1486,15 +1370,23 @@ const switchToLowPerformance = () => {
 // 可见性检测
 let animate; // 前向声明
 
+function scheduleRender() {
+    if (rafId === null && animate && renderer && isVisible && !isPaused && shouldRender) {
+        rafId = requestAnimationFrame(animate);
+    }
+}
+
+function cancelRender() {
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = null;
+    frameCount = 0;
+    lastFPSCheck = performance.now();
+}
+
 const handleVisibilityChange = () => {
     isVisible = !document.hidden;
-    if (!isVisible) {
-        // 页面不可见时停止渲染
-        if (renderer) renderer.setAnimationLoop(null);
-    } else {
-        // 恢复渲染
-        if (renderer && animate) renderer.setAnimationLoop(animate);
-    }
+    if (isVisible) scheduleRender();
+    else cancelRender();
 };
 
 // 监听页面可见性
@@ -1542,16 +1434,12 @@ const alignSandbox = (sandboxModel, scene, loadMode = '') => {
     
     const logPrefix = loadMode ? `(${loadMode})` : '';
     
-    // 对齐沙盘：让沙盘底座贴地（Y=0）
-    const sandboxBox = new Box3().setFromObject(sandboxModel);
-    const offsetY = -sandboxBox.min.y;
-    sandboxModel.position.y = offsetY;
-    
-    console.log(`📐 沙盘模型自动对齐${logPrefix}:`);
-    console.log(`  - 包围盒最低点(调整前): Y=${sandboxBox.min.y.toFixed(3)}`);
-    console.log(`  - 偏移量: ${offsetY.toFixed(3)}`);
-    console.log(`  - 调整后沙盘位置: Y=${sandboxModel.position.y.toFixed(3)} (底座贴地)`);
-    
+    const { innerBounds, roadBounds } = getSandboxReferences(sandboxModel);
+    const center = innerBounds.getCenter(new Vector3());
+    const scale = sandboxModel.scale;
+    sandboxModel.position.set(-center.x * scale.x, -roadBounds.max.y * scale.y, -center.z * scale.z);
+    calculateSandboxDimensions(sandboxModel);
+
     // 添加调试坐标轴（检查是否已存在，避免重复添加）
     if (!scene.getObjectByName('SandboxAxes')) {
         const sandboxAxes = new AxesHelper(8);
@@ -1574,343 +1462,31 @@ const alignSandbox = (sandboxModel, scene, loadMode = '') => {
     console.log(`沙盘位置对齐完成${logPrefix} (车辆模型将在连接时动态添加并对齐)`);
 };
 
-// 计算沙盘模型尺寸的工具函数
+// 车辆坐标使用围挡内沿。整体包围盒用于显示模型尺寸。
 const calculateSandboxDimensions = (model) => {
-    if (!model) {
-        console.error('沙盘模型未找到');
-        return null;
-    }
+    const { innerBounds, roadBounds, modelBounds, roadMesh } = getSandboxReferences(model);
+    model.updateWorldMatrix(true, false);
 
-    // 关键：强制更新整个模型树的世界矩阵
-    // 必须在使用 worldToLocal() 之前调用，否则车辆和标记位置会错误！
-    model.updateMatrixWorld(true);
-    
-    // 获取模型的缩放比例
-    const scale = model.scale.x; // 假设xyz缩放比例相同
-    
-    // 1️⃣ 查找地面网格作为X/Z尺寸的基准
-    let groundMesh = null;
-    let maxGroundArea = 0;
-    
-    model.traverse((child) => {
-        if (child.isMesh) {
-            // 优先查找名为 Standardmaterial206 的地面网格（新模型）
-            if (child.name && child.name.includes('Standardmaterial206')) {
-                const meshBox = new Box3().setFromObject(child);
-                const meshSize = new Vector3();
-                meshBox.getSize(meshSize);
-                const area = meshSize.x * meshSize.z;
-                
-                if (area > maxGroundArea) {
-                    maxGroundArea = area;
-                    groundMesh = child;
-                }
-            }
-            // 备用：查找名为 MD_CaoPing 的草坪网格（旧模型）
-            else if (child.name && child.name.includes('CaoPing')) {
-                const meshBox = new Box3().setFromObject(child);
-                const meshSize = new Vector3();
-                meshBox.getSize(meshSize);
-                const area = meshSize.x * meshSize.z;
-                
-                if (area > maxGroundArea) {
-                    maxGroundArea = area;
-                    groundMesh = child;
-                }
-            }
-        }
-    });
-    
-    // 如果没找到特定名称的地面，就找最大的水平网格（Y高度接近0的网格）
-    if (!groundMesh) {
-        model.traverse((child) => {
-            if (child.isMesh) {
-                const meshBox = new Box3().setFromObject(child);
-                const meshSize = new Vector3();
-                meshBox.getSize(meshSize);
-                
-                // 找最大的接近水平的网格（高度很小的）
-                if (meshSize.y < 0.1 && meshSize.x * meshSize.z > maxGroundArea) {
-                    maxGroundArea = meshSize.x * meshSize.z;
-                    groundMesh = child;
-                }
-            }
-        });
-    }
-    
-    // 2️⃣ 计算地面尺寸（X和Z基于地面网格）
-    let groundSize = new Vector3();
-    let groundBox = null;
-    let groundName = '(未找到地面)';
-    let groundYPosition = 0; // 地面的Y坐标高度
-    
-    if (groundMesh) {
-        groundBox = new Box3().setFromObject(groundMesh);
-        groundBox.getSize(groundSize);
-        groundName = groundMesh.name || '(unnamed)';
-        
-        // 获取地面的Y坐标（使用包围盒的最大Y值作为地面高度）
-        groundYPosition = groundBox.max.y;
-        
-        console.log('🌿 地面基准:', groundName, '✅');
-        console.log('   地面高度(Y):', groundYPosition.toFixed(4), '单位');
-    }
-    
-    // 3️⃣ 查找底座网格（Standardmaterial202）- 这才是真正的 6m×5m 底座
-    let baseMesh = null;
-    let baseBoxWorld = null;
-    let baseBoxLocal = null;
-    
-    model.traverse((child) => {
-        if (child.isMesh && child.name && child.name.includes('Standardmaterial202')) {
-            baseMesh = child;
-            
-            // 获取世界坐标包围盒
-            baseBoxWorld = new Box3().setFromObject(child);
-            
-            // 计算沙盘局部坐标系中的包围盒
-            // 方法：将世界坐标的8个顶点转换为沙盘局部坐标
-            const worldCorners = [
-                new Vector3(baseBoxWorld.min.x, baseBoxWorld.min.y, baseBoxWorld.min.z),
-                new Vector3(baseBoxWorld.max.x, baseBoxWorld.min.y, baseBoxWorld.min.z),
-                new Vector3(baseBoxWorld.min.x, baseBoxWorld.max.y, baseBoxWorld.min.z),
-                new Vector3(baseBoxWorld.max.x, baseBoxWorld.max.y, baseBoxWorld.min.z),
-                new Vector3(baseBoxWorld.min.x, baseBoxWorld.min.y, baseBoxWorld.max.z),
-                new Vector3(baseBoxWorld.max.x, baseBoxWorld.min.y, baseBoxWorld.max.z),
-                new Vector3(baseBoxWorld.min.x, baseBoxWorld.max.y, baseBoxWorld.max.z),
-                new Vector3(baseBoxWorld.max.x, baseBoxWorld.max.y, baseBoxWorld.max.z),
-            ];
-            
-            // 转换为局部坐标
-            baseBoxLocal = new Box3();
-            worldCorners.forEach(corner => {
-                const localCorner = model.worldToLocal(corner.clone());
-                baseBoxLocal.expandByPoint(localCorner);
-            });
-            
-            console.log('🎯 底座网格:', child.name);
-        }
-    });
-    
-    // 如果没找到 Standardmaterial202，使用整体包围盒
-    if (!baseBoxLocal) {
-        console.warn('未找到 Standardmaterial202 底座，使用整体包围盒');
-        baseBoxWorld = new Box3().setFromObject(model);
-        
-        // 转换为局部坐标
-        const worldCorners = [
-            new Vector3(baseBoxWorld.min.x, baseBoxWorld.min.y, baseBoxWorld.min.z),
-            new Vector3(baseBoxWorld.max.x, baseBoxWorld.min.y, baseBoxWorld.min.z),
-            new Vector3(baseBoxWorld.min.x, baseBoxWorld.max.y, baseBoxWorld.min.z),
-            new Vector3(baseBoxWorld.max.x, baseBoxWorld.max.y, baseBoxWorld.min.z),
-            new Vector3(baseBoxWorld.min.x, baseBoxWorld.min.y, baseBoxWorld.max.z),
-            new Vector3(baseBoxWorld.max.x, baseBoxWorld.min.y, baseBoxWorld.max.z),
-            new Vector3(baseBoxWorld.min.x, baseBoxWorld.max.y, baseBoxWorld.max.z),
-            new Vector3(baseBoxWorld.max.x, baseBoxWorld.max.y, baseBoxWorld.max.z),
-        ];
-        
-        baseBoxLocal = new Box3();
-        worldCorners.forEach(corner => {
-            const localCorner = model.worldToLocal(corner.clone());
-            baseBoxLocal.expandByPoint(localCorner);
-        });
-    }
-    
-    const baseSize = new Vector3();
-    baseBoxLocal.getSize(baseSize);
-    const center = baseBoxLocal.getCenter(new Vector3());
-    
-    console.log('📐 底座尺寸(局部坐标):', `${baseSize.x.toFixed(2)} × ${baseSize.z.toFixed(2)} × ${baseSize.y.toFixed(2)}`);
-    // ⭐ 重要：使用底座的局部坐标尺寸对应客户端定义的 6m × 5m
-    const modelSize = {
-        x: baseSize.x,  // 底座宽度（局部坐标）
-        y: baseSize.y,  // 底座高度
-        z: baseSize.z   // 底座深度（局部坐标）
+    const sizeOf = (box) => {
+        const { x: width, y: height, z: depth } = box.getSize(new Vector3());
+        return { width, height, depth, aspectRatio: width / depth };
     };
-    
-    // 计算原始尺寸（这些已经是局部坐标，但如果沙盘自身有缩放，需要考虑）
-    const originalSize = {
-        x: modelSize.x,  // 局部坐标已经考虑了沙盘的缩放
-        y: modelSize.y,
-        z: modelSize.z
+    const worldModelBounds = modelBounds.clone().applyMatrix4(model.matrixWorld);
+    const worldRoadBounds = roadBounds.clone().applyMatrix4(model.matrixWorld);
+    const bounds = { min: innerBounds.min.clone(), max: innerBounds.max.clone() };
+    updateSandboxBounds(bounds);
+
+    return {
+        logical: { ...LOGICAL_DIMENSIONS, aspectRatio: LOGICAL_DIMENSIONS.width / LOGICAL_DIMENSIONS.depth },
+        scaled: sizeOf(worldModelBounds),
+        original: sizeOf(modelBounds),
+        groundMesh: { name: roadMesh.name, ...sizeOf(worldRoadBounds), yPosition: worldRoadBounds.max.y },
+        center: innerBounds.getCenter(new Vector3()),
+        bounds,
+        ground: { name: roadMesh.name, found: true, yPosition: worldRoadBounds.max.y },
+        scale: model.scale.x
     };
-    
-    // ⭐ 逻辑尺寸：与实物沙盘物理尺寸一致（用于坐标转换）
-    const LOGICAL_DIMENSIONS = {
-        width: 5.496,   // X轴（米）- 实物沙盘物理尺寸
-        depth: 4.0      // Z轴（米）- 实物沙盘物理尺寸
-    };
-    
-    // 验证长宽比（应该接近 5.496:4.0 = 1.374）
-    const aspectRatio = modelSize.x / modelSize.z;
-    console.log(`📊 底座长宽比: ${aspectRatio.toFixed(3)} (应该接近 ${(LOGICAL_DIMENSIONS.width / LOGICAL_DIMENSIONS.depth).toFixed(3)})`);
-    
-    // 坐标范围（用于坐标转换）- 使用底座的**局部坐标**包围盒
-    const bounds = {
-        min: {
-            x: baseBoxLocal.min.x,
-            y: baseBoxLocal.min.y,
-            z: baseBoxLocal.min.z
-        },
-        max: {
-            x: baseBoxLocal.max.x,
-            y: baseBoxLocal.max.y,
-            z: baseBoxLocal.max.z
-        }
-    };
-    
-    const dimensions = {
-        // ⭐ 逻辑尺寸（用于坐标转换，固定值）
-        logical: {
-            width: LOGICAL_DIMENSIONS.width,    // 6.0m
-            depth: LOGICAL_DIMENSIONS.depth,    // 5.0m
-            aspectRatio: LOGICAL_DIMENSIONS.width / LOGICAL_DIMENSIONS.depth  // 1.2
-        },
-        // 模型实际尺寸（场景中，整个模型包括底座）
-        scaled: {
-            width: modelSize.x,   // X轴宽度（整体）
-            height: modelSize.y,  // Y轴高度（整体）
-            depth: modelSize.z,   // Z轴深度（整体）
-            aspectRatio: aspectRatio  // 实际长宽比
-        },
-        // 模型原始尺寸（缩放前，整体）
-        original: {
-            width: originalSize.x,   // X轴宽度
-            height: originalSize.y,  // Y轴高度
-            depth: originalSize.z    // Z轴深度
-        },
-        // 地面网格信息（仅供参考）
-        groundMesh: groundMesh ? {
-            name: groundName,
-            width: groundSize.x,
-            depth: groundSize.z,
-            yPosition: groundYPosition
-        } : null,
-        // 中心点位置
-        center: {
-            x: center.x,
-            y: center.y,
-            z: center.z
-        },
-        // 包围盒范围（整体，用于坐标转换）
-        bounds: bounds,
-        // 地面信息
-        ground: {
-            name: groundName,
-            found: !!groundMesh,
-            yPosition: groundYPosition  // 地面的Y坐标高度
-        },
-        // 缩放比例
-        scale: scale
-    };
-    
-    console.log(`📏 沙盘尺寸 - 逻辑: ${LOGICAL_DIMENSIONS.width}m × ${LOGICAL_DIMENSIONS.depth}m (用于坐标转换) ✅`);
-    
-    // 更新坐标转换模块的动态包围盒
-    // 使用底座的**局部坐标**包围盒
-    // 因为客户端的 6m×5m 对应底座，车辆是沙盘的子对象（使用局部坐标）
-    updateSandboxBounds({
-        min: { x: dimensions.bounds.min.x, y: dimensions.bounds.min.y, z: dimensions.bounds.min.z },
-        max: { x: dimensions.bounds.max.x, y: dimensions.bounds.max.y, z: dimensions.bounds.max.z },
-        scale: 1.0  // 已经是局部坐标，不需要缩放
-    });
-    console.log(`坐标转换包围盒已更新（使用底座局部坐标 ${baseMesh ? baseMesh.name : '整体包围盒'}）`);
-    console.log(`   更新后的包围盒: X[${dimensions.bounds.min.x.toFixed(3)} ~ ${dimensions.bounds.max.x.toFixed(3)}], Z[${dimensions.bounds.min.z.toFixed(3)} ~ ${dimensions.bounds.max.z.toFixed(3)}]`);
-    
-    // ★ 模型实际尺寸汇总（方便对比实物）
-    const actualW = dimensions.bounds.max.x - dimensions.bounds.min.x;
-    const actualD = dimensions.bounds.max.z - dimensions.bounds.min.z;
-    console.log(`\n========== 📏 模型地面尺寸汇总 ==========`);
-    console.log(`  模型实际尺寸: X=${actualW.toFixed(4)}m × Z=${actualD.toFixed(4)}m`);
-    console.log(`  逻辑映射尺寸: X=${LOGICAL_DIMENSIONS.width.toFixed(4)}m × Z=${LOGICAL_DIMENSIONS.depth.toFixed(4)}m`);
-    console.log(`  X缩放比: ${(LOGICAL_DIMENSIONS.width / actualW).toFixed(4)} (逻辑/实际)`);
-    console.log(`  Z缩放比: ${(LOGICAL_DIMENSIONS.depth / actualD).toFixed(4)} (逻辑/实际)`);
-    console.log(`  包围盒X: ${dimensions.bounds.min.x.toFixed(4)} ~ ${dimensions.bounds.max.x.toFixed(4)}`);
-    console.log(`  包围盒Z: ${dimensions.bounds.min.z.toFixed(4)} ~ ${dimensions.bounds.max.z.toFixed(4)}`);
-    console.log(`==========================================\n`);
-    
-    if (groundMesh && groundBox) {
-        console.log(`💡 Standardmaterial206 范围（仅用于车辆Y高度计算）:`);
-        console.log(`  - X: ${groundBox.min.x.toFixed(3)} ~ ${groundBox.max.x.toFixed(3)}`);
-        console.log(`  - Z: ${groundBox.min.z.toFixed(3)} ~ ${groundBox.max.z.toFixed(3)}`);
-        console.log(`  - Y (路面高度): ${groundYPosition.toFixed(3)}`);
-    }
-    
-    // // 🧪 测试坐标映射（手动验证）
-    // console.log('🧪 验证坐标映射（客户端 → 沙盘局部）:');
-    // console.log(`   客户端(0, 0) 应该 → 局部(-3.000, 2.500) [左下角]`);
-    // console.log(`   客户端(6, 0) 应该 → 局部(3.000, 2.500) [右下角]`);
-    // console.log(`   客户端(0, 5) 应该 → 局部(-3.000, -2.500) [左上角]`);
-    // console.log(`   客户端(6, 5) 应该 → 局部(3.000, -2.500) [右上角]`);
-    
-    // // 🔍 打印整个沙盘模型的可视边界（世界坐标 + 局部坐标）
-    // const overallBoxWorld = new Box3().setFromObject(model);
-    // const overallSizeWorld = overallBoxWorld.getSize(new Vector3());
-    // const overallWorldCorners = [
-    //     new Vector3(overallBoxWorld.min.x, overallBoxWorld.min.y, overallBoxWorld.min.z),
-    //     new Vector3(overallBoxWorld.max.x, overallBoxWorld.min.y, overallBoxWorld.min.z),
-    //     new Vector3(overallBoxWorld.min.x, overallBoxWorld.max.y, overallBoxWorld.min.z),
-    //     new Vector3(overallBoxWorld.max.x, overallBoxWorld.max.y, overallBoxWorld.min.z),
-    //     new Vector3(overallBoxWorld.min.x, overallBoxWorld.min.y, overallBoxWorld.max.z),
-    //     new Vector3(overallBoxWorld.max.x, overallBoxWorld.min.y, overallBoxWorld.max.z),
-    //     new Vector3(overallBoxWorld.min.x, overallBoxWorld.max.y, overallBoxWorld.max.z),
-    //     new Vector3(overallBoxWorld.max.x, overallBoxWorld.max.y, overallBoxWorld.max.z),
-    // ];
-    // const overallBoxLocal = new Box3();
-    // overallWorldCorners.forEach(c => overallBoxLocal.expandByPoint(model.worldToLocal(c.clone())));
-    // const overallSizeLocal = overallBoxLocal.getSize(new Vector3());
-    // console.log('==========================================');
-    // console.log('📐 沙盘模型实际可视边界（整体包围盒）:');
-    // console.log(`  🌍 世界坐标:`);
-    // console.log(`    X: ${overallBoxWorld.min.x.toFixed(4)} ~ ${overallBoxWorld.max.x.toFixed(4)} (尺寸: ${overallSizeWorld.x.toFixed(4)})`);
-    // console.log(`    Y: ${overallBoxWorld.min.y.toFixed(4)} ~ ${overallBoxWorld.max.y.toFixed(4)} (尺寸: ${overallSizeWorld.y.toFixed(4)})`);
-    // console.log(`    Z: ${overallBoxWorld.min.z.toFixed(4)} ~ ${overallBoxWorld.max.z.toFixed(4)} (尺寸: ${overallSizeWorld.z.toFixed(4)})`);
-    // console.log(`  📦 局部坐标（沙盘自身坐标系）:`);
-    // console.log(`    X: ${overallBoxLocal.min.x.toFixed(4)} ~ ${overallBoxLocal.max.x.toFixed(4)} (尺寸: ${overallSizeLocal.x.toFixed(4)})`);
-    // console.log(`    Y: ${overallBoxLocal.min.y.toFixed(4)} ~ ${overallBoxLocal.max.y.toFixed(4)} (尺寸: ${overallSizeLocal.y.toFixed(4)})`);
-    // console.log(`    Z: ${overallBoxLocal.min.z.toFixed(4)} ~ ${overallBoxLocal.max.z.toFixed(4)} (尺寸: ${overallSizeLocal.z.toFixed(4)})`);
-    // console.log(`  🔧 模型缩放: ${scale}`);
-    // console.log('==========================================');
-    
-    // // 🔍 分析所有大型网格，找出各个部件的实际尺寸
-    // console.log('🔍 沙盘中所有大型网格（按面积排序，面积>1）:');
-    // const meshInfoList = [];
-    // model.traverse((child) => {
-    //     if (child.isMesh && child.geometry) {
-    //         const box = new Box3().setFromObject(child);
-    //         const size = box.getSize(new Vector3());
-    //         const area = size.x * size.z;
-    //         if (area > 1) {
-    //             meshInfoList.push({
-    //                 name: child.name || '(unnamed)',
-    //                 area: area,
-    //                 size: { x: size.x, y: size.y, z: size.z },
-    //                 bounds: { 
-    //                     minX: box.min.x, maxX: box.max.x, 
-    //                     minY: box.min.y, maxY: box.max.y,
-    //                     minZ: box.min.z, maxZ: box.max.z 
-    //                 },
-    //                 aspectRatio: size.x / size.z,
-    //                 visible: child.visible
-    //             });
-    //         }
-    //     }
-    // });
-    // meshInfoList.sort((a, b) => b.area - a.area);
-    // console.log(`找到 ${meshInfoList.length} 个大型网格:`);
-    // meshInfoList.forEach((info, index) => {
-    //     console.log(`  ${index + 1}. ${info.name}:`);
-    //     console.log(`     面积: ${info.area.toFixed(2)}, 长宽比: ${info.aspectRatio.toFixed(3)} ${Math.abs(info.aspectRatio - 1.2) < 0.05 ? '(接近6:5)' : ''}`);
-    //     console.log(`     尺寸: ${info.size.x.toFixed(4)} × ${info.size.y.toFixed(4)} × ${info.size.z.toFixed(4)}`);
-    //     console.log(`     X: [${info.bounds.minX.toFixed(4)}, ${info.bounds.maxX.toFixed(4)}]`);
-    //     console.log(`     Y: [${info.bounds.minY.toFixed(4)}, ${info.bounds.maxY.toFixed(4)}]`);
-    //     console.log(`     Z: [${info.bounds.minZ.toFixed(4)}, ${info.bounds.maxZ.toFixed(4)}]`);
-    // });
-    
-    
-    return dimensions;
 };
-
 
 // 控制坐标轴显示的函数
 export const toggleAxesVisibility = (visible) => {
@@ -1965,149 +1541,10 @@ export const getSandboxDimensionsInfo = () => {
     return calculateSandboxDimensions(sandboxModel);
 };
 
-// ============ 道路表面高度管理 ============
-let cachedRoadSurfaceY = null; // 缓存道路表面高度
-
-/**
- * 查找地面网格（支持多种命名方式）
- * @returns {Object|null} 地面网格的信息 {mesh, worldBox, localY}
- */
-const findGroundMesh = () => {
-    const sandboxModel = models.get('sandbox');
-    if (!sandboxModel) {
-        return null;
-    }
-    
-    // 关键修复：强制更新沙盘模型的变换矩阵
-    // 必须在使用 worldToLocal() 之前调用，否则在某些情况下（如工控机）
-    // 沙盘的 matrixWorld 可能未更新，导致坐标转换错误
-    sandboxModel.updateMatrixWorld(true);
-    
-    // 优先使用停车位平面（P1/P2）作为路面参考（它们精确地位于道路表面）
-    const roadSurfaceRefNames = ['P1', 'P2'];
-    // 后备：使用地面网格名称列表
-    const groundMeshNames = [
-        'Standardmaterial206',  // 新沙盘模型（带底座）
-        'MD_CaoPing',          // 旧沙盘模型（草坪）
-        'Ground',              // 通用命名
-        'Plane',               // 平面命名
-        'Floor',                // 地板命名
-        '地面'
-    ];
-    
-    let foundMesh = null;
-    let maxArea = 0;
-    let refMesh = null;  // 路面参考mesh（P1/P2）
-    
-    // 遍历沙盘模型，查找路面参考和地面网格
-    sandboxModel.traverse((child) => {
-        // P1/P2 可能是任意类型（Mesh、Group、Object3D 等），不限制 isMesh
-        if (!refMesh && roadSurfaceRefNames.some(name => child.name === name)) {
-            refMesh = child;
-        }
-        
-        if (child.isMesh && child.geometry) {
-            // 同时查找后备地面网格
-            const matchesName = groundMeshNames.some(name => 
-                child.name.includes(name)
-            );
-            
-            if (matchesName) {
-                const box = new Box3().setFromObject(child);
-                const size = box.getSize(new Vector3());
-                const area = size.x * size.z; // XZ平面面积
-                
-                // 选择面积最大的作为地面（避免误选小网格）
-                if (area > maxArea) {
-                    maxArea = area;
-                    foundMesh = child;
-                }
-            }
-        }
-    });
-    
-    // 优先使用路面参考mesh
-    if (refMesh) {
-        foundMesh = refMesh;
-    }
-    
-    if (foundMesh) {
-        // 计算世界坐标包围盒
-        const worldBox = new Box3().setFromObject(foundMesh);
-        
-        // 将地面顶部的世界坐标转换为沙盘局部坐标
-        const worldTopCenter = new Vector3(
-            (worldBox.min.x + worldBox.max.x) / 2,
-            worldBox.max.y,  // 地面顶部
-            (worldBox.min.z + worldBox.max.z) / 2
-        );
-        
-        // 转换为沙盘局部坐标
-        const localPosition = sandboxModel.worldToLocal(worldTopCenter.clone());
-        
-        return { 
-            mesh: foundMesh, 
-            worldBox: worldBox,
-            localY: localPosition.y  // 地面在沙盘局部坐标系中的 Y 值
-        };
-    }
-    
-    return null;
-};
-
-/**
- * 获取沙盘道路表面的Y坐标（沙盘局部坐标系）
- * @returns {number} 道路表面的Y坐标（局部坐标）
- */
+// GLB 的局部 Y 对应车辆协议的 Z。道路顶面是高程零点。
 export const getRoadSurfaceY = () => {
-    // 如果有缓存，直接返回
-    if (cachedRoadSurfaceY !== null) {
-        return cachedRoadSurfaceY;
-    }
-    
-    // 修复：如果沙盘未加载，尝试等待或返回合理的默认值
     const sandboxModel = models.get('sandbox');
-    if (!sandboxModel) {
-        plWarn('[Scene3D] getRoadSurfaceY: 沙盘模型未加载，返回 0（可能导致高度不准确）').catch(() => {});
-        console.warn('沙盘模型未加载，getRoadSurfaceY() 返回 0（可能导致高度不准确）');
-        console.warn('   建议：在沙盘加载完成后再调用此函数，或使用 raycaster 直接检测');
-        // 不缓存这个值，下次调用时会重新尝试获取
-        return 0;
-    }
-    
-    // 尝试查找地面网格
-    const groundMeshInfo = findGroundMesh();
-    if (groundMeshInfo) {
-        // 使用地面网格在沙盘局部坐标系中的Y坐标
-        cachedRoadSurfaceY = groundMeshInfo.localY;
-        console.log(`地面高度已缓存 (沙盘局部坐标): Y = ${cachedRoadSurfaceY.toFixed(4)} (地面网格: ${groundMeshInfo.mesh.name}, 世界坐标: ${groundMeshInfo.worldBox.max.y.toFixed(4)})`);
-        return cachedRoadSurfaceY;
-    }
-    
-    // 如果找不到地面网格，使用沙盘底部（局部坐标）
-    console.warn('未找到地面网格，使用沙盘底部作为地面高度');
-    
-    // 关键修复：强制更新沙盘模型的变换矩阵（即使已在 findGroundMesh 中调用，这里再次确保）
-    sandboxModel.updateMatrixWorld(true);
-    
-    const worldBox = new Box3().setFromObject(sandboxModel);
-    const worldBottomCenter = new Vector3(
-        (worldBox.min.x + worldBox.max.x) / 2,
-        worldBox.min.y,
-        (worldBox.min.z + worldBox.max.z) / 2
-    );
-    const localPosition = sandboxModel.worldToLocal(worldBottomCenter);
-    cachedRoadSurfaceY = localPosition.y;
-    
-    return cachedRoadSurfaceY;
-};
-
-/**
- * 清除地面高度缓存（当沙盘模型更换时调用）
- */
-export const clearRoadSurfaceCache = () => {
-    cachedRoadSurfaceY = null;
-    console.log('地面高度缓存已清除');
+    return sandboxModel ? getSandboxReferences(sandboxModel).roadBounds.max.y : 0;
 };
 
 // ============ 标记管理（施工标记、起点、终点） ============
@@ -2253,7 +1690,7 @@ export const createConstructionMarkerAt = (x, z, options = {}) => {
     
     if (typeof options.y === 'number') {
         // 直接使用提供的Y坐标（来自raycaster与模型表面的交点）
-        markerY = options.y + 0.01; // 稍微抬高避免Z-fighting
+        markerY = options.y;
         calculationMethod = 'raycaster';
         console.log(`使用raycaster检测的高度: Y=${markerY.toFixed(3)}`);
     } else {
@@ -2281,6 +1718,8 @@ export const createConstructionMarkerAt = (x, z, options = {}) => {
     
     sprite.position.set(x, markerY, z);
     sprite.name = 'ConstructionMarker';
+    sprite.userData.map = mapPoint(x, z);
+    sprite.userData.elevationZ = Math.max(0, markerY - getRoadSurfaceY());
 
     // 将标记添加到沙盘模型内部，而不是modelsGroup
     sandboxModel.add(sprite);
@@ -2340,6 +1779,8 @@ export const getConstructionMarkersDetails = () => {
         if (sprite && sprite.position) {
             markers.push({
                 id: id,
+                map: sprite.userData.map,
+                elevationZ: sprite.userData.elevationZ,
                 modelX: sprite.position.x,  // 模型局部坐标 X
                 modelY: sprite.position.y,  // 模型局部坐标 Y（高度）
                 modelZ: sprite.position.z   // 模型局部坐标 Z
@@ -2353,22 +1794,14 @@ export const getConstructionMarkersDetails = () => {
 export const pauseRendering = () => {
     console.log('🛑 暂停Three.js渲染');
     isPaused = true;
-    if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-    }
-    if (renderer) {
-        renderer.setAnimationLoop(null);
-    }
+    cancelRender();
 };
 
 // 恢复Three.js渲染
 export const resumeRendering = () => {
     console.log('▶️ 恢复Three.js渲染');
     isPaused = false;
-    if (shouldRender && isVisible && animate) {
-        rafId = requestAnimationFrame(animate);
-    }
+    scheduleRender();
 };
 
 // 标记场景需要重新渲染（用于插值系统）
@@ -2441,17 +1874,53 @@ const setupMouseEventListeners = () => {
         }
     });
     
-    // 🔧 触屏事件监听在 renderer.domElement (canvas) 上
-    // 避免影响 UI 元素的触屏滚动
-    if (renderer && renderer.domElement) {
-        renderer.domElement.addEventListener('touchstart', onMouseDown, { passive: false });
-        renderer.domElement.addEventListener('touchmove', onMouseMove, { passive: false });
-        renderer.domElement.addEventListener('touchend', onMouseUp, { passive: false });
-    }
+    removeTouchSelection?.();
+    const seenGestures = new Set();
+    const stopGestures = bindSceneGestures(window, renderer.domElement, controls, count => {
+        if (!import.meta.env.DEV || seenGestures.has(count)) return;
+        seenGestures.add(count);
+        logInfo('[TY-Touch] camera updated, fingers=' + count).catch(() => {});
+    });
+    const stopSelection = bindTouchSelection(window, renderer.domElement, {
+        start: onMouseDown,
+        move: onMouseMove,
+        end: onMouseUp,
+        cancel: clearSelectionPreview,
+    });
+    removeTouchSelection = () => { stopGestures(); stopSelection(); };
 };
 
 // 鼠标按下事件
+// 只拾取地面和桥面，忽略车身、道闸、标记和道路上方的装饰物
+function roadHit(clientX, clientY, flat = false) {
+    const sandbox = models.get('sandbox');
+    if (!sandbox) return null;
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    camera.updateMatrixWorld();
+    sandbox.updateWorldMatrix(true, true);
+    mouse.set((clientX - rect.left) * 2 / rect.width - 1, 1 - (clientY - rect.top) * 2 / rect.height);
+    raycaster.setFromCamera(mouse, camera);
+    const { roadBounds, innerBounds } = getSandboxReferences(sandbox);
+    const ground = sandbox.localToWorld(new Vector3(0, roadBounds.max.y, 0));
+    const plane = new Plane(new Vector3(0, 1, 0), -ground.y);
+    const point = raycaster.ray.intersectPlane(plane, new Vector3());
+    if (!point) return null;
+    const deck = !flat && sandbox.getObjectByName('Line199');
+    const hit = deck && raycaster.intersectObject(deck, false)[0];
+    if (hit && hit.point.y > ground.y + 0.001) point.copy(hit.point);
+    const p = sandbox.worldToLocal(point.clone());
+    if (p.x < innerBounds.min.x || p.x > innerBounds.max.x ||
+        p.z < innerBounds.min.z || p.z > innerBounds.max.z) return null;
+    return { point, elevated: !!hit && point.y > ground.y + 0.001 };
+}
+
+let pickedDeck = false;
 const onMouseDown = (event) => {
+    if (event.button === 1 && isEventFromCanvas(event)) {
+        event.preventDefault(); // 中键交给 OrbitControls，避免浏览器自动滚屏
+        return;
+    }
     if (!isPoseSelectionMode && !isPointSelectionMode && !isParkingSlotSelectionMode) return;
     
     // 关键修复：只处理 canvas 的点击，忽略 UI 元素
@@ -2472,37 +1941,12 @@ const onMouseDown = (event) => {
         event.stopPropagation();  // 阻止事件冒泡到父元素
         isMouseDown = true;
         
-        // 获取鼠标/触屏在屏幕上的位置 - 更精确的计算
-        const rect = container.getBoundingClientRect();
-        const mouseX = ((clientX - rect.left) / rect.width) * 2 - 1;
-        const mouseY = -((clientY - rect.top) / rect.height) * 2 + 1;
-        
-        // 设置鼠标坐标
-        mouse.x = mouseX;
-        mouse.y = mouseY;
-        
-        // 射线检测
-        raycaster.setFromCamera({ x: mouseX, y: mouseY }, camera);
-        
-        // 🎯 优先检测与沙盘模型的交点（获取真实表面坐标）
-        const sandboxModel = models.get('sandbox');
-        let intersects = [];
-        
-        if (sandboxModel) {
-            // 递归检测沙盘模型的所有子网格
-            intersects = raycaster.intersectObjects([sandboxModel], true);
-        }
-        
-        // 如果没有与沙盘相交，则使用地面平面作为后备
-        if (intersects.length === 0 && groundPlane) {
-            intersects = raycaster.intersectObjects([groundPlane]);
-        }
-        
-        if (intersects.length > 0) {
-            // 直接使用射线检测得到的点，这已经是模型表面的真实世界坐标
-            startPosition = intersects[0].point.clone();
-            console.log(`点击位置 - 世界坐标: X=${startPosition.x.toFixed(3)}, Y=${startPosition.y.toFixed(3)}, Z=${startPosition.z.toFixed(3)}`);
-            
+        const hit = roadHit(clientX, clientY, isParkingSlotSelectionMode);
+        startPosition = null;
+        currentPosition = null;
+        pickedDeck = !!hit?.elevated;
+        if (hit) {
+            startPosition = hit.point;
             currentPosition = startPosition.clone();
             
             // 只在位姿选择模式下创建位置标记（点选择模式和车位选择模式不需要）
@@ -2535,31 +1979,10 @@ const onMouseMove = (event) => {
     const clientX = isTouchEvent ? event.touches[0].clientX : event.clientX;
     const clientY = isTouchEvent ? event.touches[0].clientY : event.clientY;
     
-    // 获取鼠标/触屏在屏幕上的位置 - 更精确的计算
-    const rect = container.getBoundingClientRect();
-    const mouseX = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const mouseY = -((clientY - rect.top) / rect.height) * 2 + 1;
-    
-    // 射线检测
-    raycaster.setFromCamera({ x: mouseX, y: mouseY }, camera);
-    
-    // 🎯 优先检测与沙盘模型的交点
-    const sandboxModel = models.get('sandbox');
-    let intersects = [];
-    
-    if (sandboxModel) {
-        intersects = raycaster.intersectObjects([sandboxModel], true);
-    }
-    
-    // 如果没有与沙盘相交，则使用地面平面作为后备
-    if (intersects.length === 0 && groundPlane) {
-        intersects = raycaster.intersectObjects([groundPlane]);
-    }
-    
-    if (intersects.length > 0) {
-        // 直接使用射线检测得到的点
-        currentPosition = intersects[0].point.clone();
-        
+    const hit = roadHit(clientX, clientY);
+    if (hit) {
+        currentPosition = hit.point;
+
         // 更新方向线
         updateDirectionLine(startPosition, currentPosition);
     }
@@ -2574,9 +1997,6 @@ const onMouseUp = (event) => {
     if (isTouchEvent || event.button === 0) {
         event.preventDefault();
         isMouseDown = false;
-        
-        // 重新启用相机控制
-        if (controls) controls.enabled = true;
         
         if (isParkingSlotSelectionMode && startPosition) {
             // 车位选择模式：查找最近的空闲车位
@@ -2622,6 +2042,7 @@ const onMouseUp = (event) => {
                 }
                 
                 pointSelectionCallback({
+                    onDeck: pickedDeck,
                     x: localX,
                     y: localY,
                     z: localZ
@@ -2896,28 +2317,12 @@ const createGroundPlane = () => {
     //     groundPlane = null;
     // }
     
-    // 关键修复：bounds 是局部坐标，需要乘以缩放因子得到世界坐标尺寸
-    const scale = dimensions.scale || 4.5;  // 沙盘缩放因子
-    const localWidth = dimensions.bounds.max.x - dimensions.bounds.min.x;
-    const localDepth = dimensions.bounds.max.z - dimensions.bounds.min.z;
-    
-    // 世界坐标中的实际尺寸
-    const worldWidth = localWidth * scale;
-    const worldDepth = localDepth * scale;
-    
-    // 中心点也需要考虑缩放（或直接从沙盘模型获取世界坐标）
-    const sandboxModel = models.get('sandbox');
-    let centerX = 0, centerZ = 0;
-    if (sandboxModel) {
-        const worldPos = new Vector3();
-        sandboxModel.getWorldPosition(worldPos);
-        centerX = worldPos.x;
-        centerZ = worldPos.z;
-    }
-    
-    // 使用实际的地面高度（如果有的话），否则默认为0
-    const groundY = dimensions.ground.found ? dimensions.ground.yPosition : 0;
-    
+    const { bounds, center, ground, scale } = dimensions;
+    const worldWidth = (bounds.max.x - bounds.min.x) * scale;
+    const worldDepth = (bounds.max.z - bounds.min.z) * scale;
+    const worldCenter = models.get('sandbox').localToWorld(new Vector3(center.x, 0, center.z));
+    const groundY = ground.yPosition;
+
     // 创建足够大的平面确保覆盖整个沙盘区域（扩大2倍确保充分覆盖）
     const geometry = new PlaneGeometry(worldWidth * 2, worldDepth * 2);
     const material = new MeshBasicMaterial({ 
@@ -2929,15 +2334,26 @@ const createGroundPlane = () => {
     
     groundPlane = new Mesh(geometry, material);
     groundPlane.rotation.x = -Math.PI / 2; // 水平放置
-    groundPlane.position.set(centerX, groundY, centerZ); // 使用实际地面高度和中心位置
+    groundPlane.position.set(worldCenter.x, groundY, worldCenter.z); // 使用实际地面高度和中心位置
     groundPlane.visible = false; // 不可见，只用于射线检测
     scene.add(groundPlane);
     
     console.log('🎯 地面检测平面已创建:', {
         世界尺寸: `${worldWidth.toFixed(1)} × ${worldDepth.toFixed(1)}`,
         平面尺寸: `${(worldWidth * 2).toFixed(1)} × ${(worldDepth * 2).toFixed(1)}`,
-        中心: `(${centerX.toFixed(1)}, ${groundY.toFixed(2)}, ${centerZ.toFixed(1)})`
+        中心: `(${worldCenter.x.toFixed(1)}, ${groundY.toFixed(2)}, ${worldCenter.z.toFixed(1)})`
     });
+};
+
+// 选择模式占用左键和触摸，中键仍可平移视角。
+const updateSelectionControls = () => {
+    if (!controls) return;
+
+    const selecting = isPoseSelectionMode || isPointSelectionMode || isParkingSlotSelectionMode;
+    controls.mouseButtons.LEFT = selecting ? null : MOUSE.ROTATE;
+    controls.touches.ONE = selecting ? null : TOUCH.ROTATE;
+    controls.touches.TWO = selecting ? null : TOUCH.DOLLY_PAN;
+    controls.enableZoom = !selecting;
 };
 
 // 开始位姿选择模式
@@ -2953,11 +2369,7 @@ export const startPoseSelectionMode = (callback) => {
     // 创建地面检测平面
     createGroundPlane();
     
-    // 🔧 禁用 OrbitControls，避免与选择模式冲突
-    if (controls) {
-        controls.enabled = false;
-        console.log('🔒 OrbitControls 已禁用（位姿选择模式）');
-    }
+    updateSelectionControls();
     
     // 修改鼠标样式
     if (container) {
@@ -2988,11 +2400,7 @@ export const startPointSelectionMode = (callback) => {
     // 创建地面检测平面
     createGroundPlane();
     
-    // 🔧 禁用 OrbitControls，避免与选择模式冲突
-    if (controls) {
-        controls.enabled = false;
-        console.log('🔒 OrbitControls 已禁用（点选择模式）');
-    }
+    updateSelectionControls();
     
     // 修改鼠标样式
     if (container) {
@@ -3020,6 +2428,7 @@ export const stopPointSelectionMode = () => {
         container.style.cursor = 'default';
     }
     
+    updateSelectionControls();
     console.log('点选择模式已停止');
 };
 
@@ -3036,11 +2445,7 @@ export const startParkingSlotSelectionMode = (callback) => {
     // 创建地面检测平面
     createGroundPlane();
     
-    // 🔧 禁用 OrbitControls，避免与选择模式冲突
-    if (controls) {
-        controls.enabled = false;
-        console.log('🔒 OrbitControls 已禁用（车位选择模式）');
-    }
+    updateSelectionControls();
     
     // 修改鼠标样式为pointer（表示可点击）
     if (container) {
@@ -3069,16 +2474,14 @@ export const stopParkingSlotSelectionMode = () => {
         container.style.cursor = 'default';
     }
     
+    updateSelectionControls();
     console.log('🅿️ 车位选择模式已停止');
 };
 
-// 停止位姿选择模式
-export const stopPoseSelectionMode = () => {
-    isPoseSelectionMode = false;
+const clearSelectionPreview = () => {
     isMouseDown = false;
     startPosition = null;
     currentPosition = null;
-    poseSelectionCallback = null;
     
     // 清除视觉元素
     if (positionMarker) {
@@ -3110,6 +2513,13 @@ export const stopPoseSelectionMode = () => {
         if (angleLabel.material) angleLabel.material.dispose();
         angleLabel = null;
     }
+};
+
+// 停止位姿选择模式
+export const stopPoseSelectionMode = () => {
+    isPoseSelectionMode = false;
+    poseSelectionCallback = null;
+    clearSelectionPreview();
     
     if (groundPlane) {
         scene.remove(groundPlane);
@@ -3123,25 +2533,21 @@ export const stopPoseSelectionMode = () => {
         container.style.cursor = 'default';
     }
     
-    // 重新启用相机控制
-    if (controls) controls.enabled = true;
+    updateSelectionControls();
     
     console.log('🛑 位姿选择模式已停止');
 };
 
 export const destroyScene = () => {
+    destroyGateManager();
+    destroyTrafficLightManager();
     // 停止位姿选择模式
     stopPoseSelectionMode();
     
     // 停止动画循环
     shouldRender = false;
-    if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-    }
-    if (renderer) {
-        renderer.setAnimationLoop(null);
-    }
+    cancelRender();
+    animate = null;
     
     // 清理性能调整定时器
     if (performanceAdjustTimer) {
@@ -3200,16 +2606,8 @@ export const destroyScene = () => {
         }
     }
     
-    // 清理 canvas 触屏事件
-    if (renderer && renderer.domElement) {
-        try {
-            renderer.domElement.removeEventListener('touchstart', onMouseDown);
-            renderer.domElement.removeEventListener('touchmove', onMouseMove);
-            renderer.domElement.removeEventListener('touchend', onMouseUp);
-        } catch (error) {
-            console.warn('清理触屏事件失败:', error);
-        }
-    }
+    removeTouchSelection?.();
+    removeTouchSelection = null;
     
     // ============================================
     
@@ -3414,7 +2812,7 @@ export const createStartPointMarker = (x, z, y = null) => {
     
     if (typeof y === 'number') {
         // 直接使用提供的Y坐标
-        markerY = y + 0.01;
+        markerY = y;
         console.log(`使用raycaster检测的高度: Y=${markerY.toFixed(3)}`);
     } else {
         // 后备方案：自动计算
@@ -3495,7 +2893,7 @@ export const createTaxiMarkersForVehicle = (vehicleId, startCoords, endCoords) =
         const aspectRatio = startTextureAspect > 0 ? startTextureAspect : 1.0;
         const height = width / aspectRatio;
         startSprite.scale.set(width, height, 1);
-        startSprite.position.set(startCoords.x, startMarkerY + 0.01, startCoords.z);
+        startSprite.position.set(startCoords.x, startMarkerY, startCoords.z);
         startSprite.name = `VehicleTaxiStartMarker_${vehicleId}`;
         sandboxModel.add(startSprite);
         
@@ -3509,7 +2907,7 @@ export const createTaxiMarkersForVehicle = (vehicleId, startCoords, endCoords) =
             const endAspectRatio = endTextureAspect > 0 ? endTextureAspect : 1.0;
             const endHeight = width / endAspectRatio;
             endSprite.scale.set(width, endHeight, 1);
-            endSprite.position.set(endCoords.x, endMarkerY + 0.01, endCoords.z);
+            endSprite.position.set(endCoords.x, endMarkerY, endCoords.z);
             endSprite.name = `VehicleTaxiEndMarker_${vehicleId}`;
             sandboxModel.add(endSprite);
             
@@ -3580,7 +2978,7 @@ export const createEndPointMarker = (x, z, y = null) => {
     
     if (typeof y === 'number') {
         // 直接使用提供的Y坐标
-        markerY = y + 0.01;
+        markerY = y;
         console.log(`使用raycaster检测的高度: Y=${markerY.toFixed(3)}`);
     } else {
         // 后备方案：自动计算

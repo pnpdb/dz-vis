@@ -231,7 +231,7 @@ pub fn run() {
             start_udp_video_server,
             stop_udp_video_server,
             get_udp_video_server_stats,
-            send_sandbox_traffic_light_duration,
+            send_sandbox_traffic_light_duration, send_tidal_direction,
             get_traffic_light_item,
             update_traffic_light_item,
             get_app_settings,

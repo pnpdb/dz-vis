@@ -7,11 +7,11 @@ import { ref } from 'vue';
 import { createLogger } from './logger.js';
 import eventBus, { EVENTS } from './eventBus.js';
 import { invoke } from '@tauri-apps/api/core';
-import { getCoordinateOffset, vehicleToModelCoordinates, applyOffsetToReceived } from './coordinateTransform.js';
+import { getCoordinateOffset, vehicleToModelCoordinates } from './coordinateTransform.js';
 import { getRoadSurfaceY } from '@/components/Scene3D/index.js';
-import { calculateVehicleElevation } from '@/components/Scene3D/vehicleManager.js';
 import { warn as plWarn, error as plError } from '@tauri-apps/plugin-log';
 
+const pendingPaths = new Map();
 const logger = createLogger('PathManager');
 
 // 保存当前开启路径显示的车辆ID集合（全局状态）
@@ -41,6 +41,7 @@ export function enablePath(vehicleId) {
  */
 export function disablePath(vehicleId) {
     pathEnabledVehicles.value.delete(vehicleId);
+    pendingPaths.delete(vehicleId);
     logger.info(`车辆 ${vehicleId} 已关闭路径显示`);
     
     // 发送事件清除该车辆的路径
@@ -53,6 +54,7 @@ export function disablePath(vehicleId) {
 export function clearAllPaths() {
     const vehicleIds = Array.from(pathEnabledVehicles.value);
     pathEnabledVehicles.value.clear();
+    pendingPaths.clear();
     logger.info(`已清空所有车辆的路径显示`);
     
     // 发送事件清除所有路径
@@ -76,46 +78,40 @@ export function enablePaths(vehicleIds) {
  * @param {number} retryCount - 重试次数（内部使用）
  */
 export async function handleVehiclePathUpdate(payload, retryCount = 0) {
+    const { vehicleId, pathFileIds = [], color, timestamp } = payload;
+    if (!isPathEnabled(vehicleId)) return;
+    const request = Symbol();
+    pendingPaths.set(vehicleId, request);
+    const current = () => pendingPaths.get(vehicleId) === request;
     try {
-        const { vehicleId, pathFileIds, color, timestamp } = payload;
         
         logger.info(`处理车辆路径更新 - 车辆: ${vehicleId}, 路径编号: [${pathFileIds.join(', ')}]`);
         
-        // 检查路径编号列表
-        if (!pathFileIds || pathFileIds.length === 0) {
-            await plWarn(`[PathManager] 车辆 ${vehicleId} 的路径编号列表为空`);
-            logger.warn(`车辆 ${vehicleId} 的路径编号列表为空`);
-            return;
-        }
-        
-        // 检查车辆是否在路径显示列表中
-        if (!isPathEnabled(vehicleId)) {
-            logger.debug(`车辆 ${vehicleId} 未开启路径显示，忽略路径更新`);
-            return;
-        }
-        
+        if (!pathFileIds.length) throw new Error('路径编号为空');
+
         // 获取当前的坐标偏移量
         const offset = getCoordinateOffset();
         
         // 调用Rust命令获取合并的路径数据（已应用偏移）
-        const result = await invoke('get_merged_path_data', {
+        const load = () => invoke('get_merged_path_data', {
             pathIds: pathFileIds,
             offsetX: offset.x,
             offsetY: offset.y
         });
-        
-        if (!result.success) {
-            await plError(`[PathManager] 获取路径数据失败 - 车辆: ${vehicleId}, 错误: ${result.message || '未知错误'}`);
-            logger.error(`获取路径数据失败 - 车辆: ${vehicleId}, 错误: ${result.message || '未知错误'}`);
-            return;
+        let result;
+        try {
+            result = await load();
+        } catch (err) {
+            // 开发时新增路线文件，正在运行的后端可能还保留启动时的路网
+            if (!current() || !String(err).includes('缺少路径文件')) throw err;
+            await invoke('reload_all_paths');
+            if (!current()) return;
+            result = await load();
         }
-        
-        if (!result.points || result.points.length === 0) {
-            await plWarn(`[PathManager] 车辆 ${vehicleId} 的路径数据为空 - 可能路径文件不存在或为空`);
-            logger.warn(`车辆 ${vehicleId} 的路径数据为空 - 可能路径文件不存在或为空`);
-            return;
-        }
-        
+
+        if (!current()) return;
+        if (!result.success || !result.points?.length) throw new Error(result.message || '路径数据为空');
+
         logger.info(`成功获取车辆 ${vehicleId} 的路径数据 - ${result.point_count} 个点`);
         
         // 获取道路表面高度
@@ -140,7 +136,7 @@ export async function handleVehiclePathUpdate(payload, retryCount = 0) {
             // 延迟后重试
             setTimeout(() => {
                 logger.info(`重试车辆 ${vehicleId} 的路径绘制（第${retryCount + 1}次）...`);
-                handleVehiclePathUpdate(payload, retryCount + 1);
+                if (current()) handleVehiclePathUpdate(payload, retryCount + 1);
             }, delayMs);
             return;
         }
@@ -155,19 +151,11 @@ export async function handleVehiclePathUpdate(payload, retryCount = 0) {
             // point已经包含了偏移量，直接转换为模型坐标
             const modelCoords = vehicleToModelCoordinates(point.x, point.y);
             
-            // 计算该位置的高架桥高度增量
-            let elevationHeight = 0;
-            try {
-                // point.x 和 point.y 是车辆坐标系，直接传入计算高度
-                const elevation = calculateVehicleElevation(point.x, point.y, null);
-                elevationHeight = elevation.height;
-            } catch (error) {
-                logger.warn(`计算路径点 (${point.x.toFixed(3)}, ${point.y.toFixed(3)}) 高度失败，使用地面高度:`, error);
-            }
-            
+            const elevation = point.z ?? 0;
             return {
                 x: modelCoords.x,
-                y: roadY + elevationHeight + 0.01, // 使用道路表面高度 + 高架桥高度增量，稍微抬高避免Z-fighting
+                elevation,
+                y: roadY + elevation + 0.01,
                 z: modelCoords.z
             };
         });
@@ -181,11 +169,13 @@ export async function handleVehiclePathUpdate(payload, retryCount = 0) {
         });
         
     } catch (error) {
-        await plError(`[PathManager] 处理车辆路径更新失败: ${error.message || '未知错误'}`);
-        await plError(`[PathManager] 错误堆栈: ${error.stack || '无堆栈信息'}`);
+        if (!current()) return;
+        eventBus.emit('vehicle-path-clear', { vehicleId });
+        await plError(`[PathManager] 处理车辆路径更新失败: ${error?.message ?? error ?? '未知错误'}`);
+        await plError(`[PathManager] 错误堆栈: ${error?.stack || '无堆栈信息'}`);
         logger.error(`处理车辆路径更新失败:`, error);
         logger.error(`错误详情: ${error.message || '未知错误'}`);
-        logger.error(`错误堆栈:`, error.stack || '无堆栈信息');
+        logger.error(`错误堆栈:`, error?.stack || '无堆栈信息');
     }
 }
 

@@ -1,7 +1,7 @@
 <template>
     <div class="form-group">
         <label class="form-label"><fa icon="car" /> 当前车辆</label>
-        <el-select 
+        <el-select v-choice-only
             v-model="selectedCarId" 
             placeholder="选择车辆"
             class="compact-select"

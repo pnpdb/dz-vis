@@ -220,6 +220,8 @@ pub fn get_message_types_config() -> MessageTypesConfig {
     receive_types.insert("HEARTBEAT".to_string(), MessageTypes::HEARTBEAT);
     receive_types.insert("VEHICLE_INFO".to_string(), MessageTypes::VEHICLE_INFO);
     receive_types.insert("SANDBOX_TRAFFIC_LIGHT_STATUS".to_string(), MessageTypes::SANDBOX_TRAFFIC_LIGHT_STATUS);
+    receive_types.insert("SANDBOX_TIDAL_STATUS".to_string(), MessageTypes::SANDBOX_TIDAL_STATUS);
+    receive_types.insert("SANDBOX_GATE_STATUS".to_string(), MessageTypes::SANDBOX_GATE_STATUS);
 
     let mut send_types = HashMap::new();
     send_types.insert("VEHICLE_CONTROL".to_string(), 0x1001u16);

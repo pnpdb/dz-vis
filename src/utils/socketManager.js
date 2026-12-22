@@ -1,3 +1,4 @@
+import { updateTidalStatus } from './tidalStatus.js';
 /**
  * Socket服务端管理工具
  * 负责启动Socket服务器、处理接收消息、发送消息给客户端
@@ -7,16 +8,19 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import vehicleBridge from '@/utils/vehicleBridge.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
-import { RECEIVE_MESSAGE_TYPES, MessageTypeUtils, VEHICLE_CONTROL_PROTOCOL, SEND_MESSAGE_TYPES, AVP_PARKING_PROTOCOL, VEHICLE_CAMERA_PROTOCOL, DATA_RECORDING_PROTOCOL, SANDBOX_LIGHTING_PROTOCOL, SANDBOX_TRAFFIC_LIGHT_PROTOCOL } from '@/constants/messageTypes.js';
+import { RECEIVE_MESSAGE_TYPES, MessageTypeUtils, VEHICLE_CONTROL_PROTOCOL, SEND_MESSAGE_TYPES, AVP_PARKING_PROTOCOL, VEHICLE_CAMERA_PROTOCOL, DATA_RECORDING_PROTOCOL, SANDBOX_LIGHTING_PROTOCOL } from '@/constants/messageTypes.js';
 import Toast from '@/utils/toast.js';
 import { createLogger, logger } from '@/utils/logger.js';
 import { debug as plDebug, info as plInfo, warn as plWarn, error as plError } from '@tauri-apps/plugin-log';
 import logHelper from '@/utils/logHelper.js'
 import { normalizeVehicleList, parseVehicleId } from '@/utils/vehicleTypes.js'
 import { useCarStore } from '@/stores/car.js'
+import { speedMagnitude } from '@/utils/dashboardReading.js'
 import { throttle, createThrottledEmitter } from '@/utils/eventThrottle.js';
-import { vehicleToModelCoordinates } from '@/utils/coordinateTransform.js';
-import { removeTaxiMarkersForVehicle, updateTrafficLightGroup, isTrafficLightManagerInitialized } from '@/components/Scene3D/index.js';
+import { vehicleToModelCoordinates, applyOffsetToReceived } from '@/utils/coordinateTransform.js';
+import { removeTaxiMarkersForVehicle } from '@/components/Scene3D/index.js';
+import { updateTrafficLights } from '@/components/Scene3D/trafficLightManager.js';
+import { updateGateMask } from '@/components/Scene3D/gateManager.js';
 import { trimVehiclePath, removePath } from '@/components/Scene3D/pathRenderer.js';
 
 const socketLogger = createLogger('SocketManager');
@@ -101,6 +105,8 @@ class SocketManager {
                 return;
             }
 
+            // 后台启动期间工控机就可能连上，先订阅事件
+            if (!this.unlisteners.length) await this.startListening();
             const result = await invoke('start_socket_server');
             socketLogger.debug('Tauri invoke 返回结果:', result);
             
@@ -111,8 +117,12 @@ class SocketManager {
             // 触发服务器启动事件（用于显示网络信息）
             eventBus.emit(EVENTS.SOCKET_SERVER_STARTED, result);
             
-            // 开始监听消息
-            this.startListening();
+            // 界面热更新时，后台也可能已经持有连接
+            try {
+                this.ensureCarStore()?.setSandboxConnected(await invoke('is_sandbox_connected'));
+            } catch (error) {
+                socketLogger.warn('读取沙盘连接状态失败', error);
+            }
             
             return result;
         } catch (error) {
@@ -160,6 +170,8 @@ class SocketManager {
         } catch (error) {
             socketLogger.error('监听Socket事件失败:', error);
             plError(`监听Socket事件失败: ${error}`).catch(() => {});
+            this.unlisteners.splice(0).forEach(unlisten => unlisten());
+            throw error;
         }
     }
 
@@ -279,9 +291,14 @@ class SocketManager {
             await this.handlePathFileSelection(carId, parsed, timestamp);
         });
 
-        // 沙盘红绿灯状态协议处理（0x3001）
-        this.setMessageHandler(RECEIVE_MESSAGE_TYPES.SANDBOX_TRAFFIC_LIGHT_STATUS, async (carId, parsed, timestamp) => {
-            await this.handleTrafficLightStatus(carId, parsed, timestamp);
+        this.setMessageHandler(RECEIVE_MESSAGE_TYPES.SANDBOX_TRAFFIC_LIGHT_STATUS, (_, parsed) => {
+            updateTrafficLights(parsed?.lights);
+        });
+        this.setMessageHandler(RECEIVE_MESSAGE_TYPES.SANDBOX_TIDAL_STATUS, (_, parsed) => {
+            updateTidalStatus(parsed);
+        });
+        this.setMessageHandler(RECEIVE_MESSAGE_TYPES.SANDBOX_GATE_STATUS, (_, parsed) => {
+            updateGateMask(parsed?.mask);
         });
     }
 
@@ -306,7 +323,7 @@ class SocketManager {
         }
         
         // 安全地提取数值，带有范围验证
-        const speed = Math.max(0, Number(parsed.speed ?? 0));
+        const speed = speedMagnitude(parsed.speed);
         const battery = Math.max(0, Math.min(100, Number(parsed.battery ?? 0)));
         const orientation = Number(parsed.orientation ?? 0);
         const pitch = Number(parsed.pitch ?? 0);
@@ -365,8 +382,9 @@ class SocketManager {
                 const orientationChanged = 
                     Math.abs((prevState.orientation ?? 0) - orientation) > 0.01;
                 
-                const speedChanged = 
-                    Math.abs((prevState.speed ?? 0) - speed) > 0.01;
+                const speedChanged = prevState.timestamp == null ||
+                    prevState.gear !== gear ||
+                    Math.round(prevState.speed * 100) !== Math.round(speed * 100);
                 
                 const batteryChanged = 
                     Math.abs((prevState.battery ?? 0) - battery) > 0.5;
@@ -409,7 +427,9 @@ class SocketManager {
                     console.log(`🚗 车辆 ${vehicleId} 导航状态 ${navigation.code}，准备裁剪路径`);
                     console.log(`   车辆坐标(原始): (${position.x.toFixed(3)}, ${position.y.toFixed(3)})`);
                     // 将车辆坐标转换为模型坐标（用于路径比较）
-                    const modelPos = vehicleToModelCoordinates(position.x, position.y);
+                    const axle = applyOffsetToReceived(position.x, position.y);
+                    const modelPos = vehicleToModelCoordinates(axle.x, axle.y);
+                    modelPos.elevation = position.z;
                     console.log(`   车辆坐标(模型): (${modelPos.x.toFixed(3)}, ${modelPos.z.toFixed(3)})`);
                     trimVehiclePath(vehicleId, modelPos, orientation, navigation.code);
                 } catch (error) {
@@ -899,7 +919,7 @@ class SocketManager {
                 return;
             }
             
-            const pathFileIds = parsed.path_file_ids || [];
+            let pathFileIds = parsed.path_file_ids || [];
             socketLogger.info(`收到路径文件选择 - 车辆: ${carId}, 路径编号: [${pathFileIds.join(', ')}], 数量: ${pathFileIds.length}`);
             
             // 检查路径编号列表
@@ -912,7 +932,11 @@ class SocketManager {
             let vehicleColor = null;
             const carStore = this.ensureCarStore();
             if (carStore && Array.isArray(carStore.carList)) {
-                const vehicle = carStore.carList.find(v => v.id === carId);
+                const vehicle = carStore.carList.find(v => v.id === Number(carId));
+                // 两台多线车都上报 [0]，3 号车走 B 上 A 下，2 号车走 A 上 B 下
+                if (pathFileIds.length === 1 && pathFileIds[0] === 0 && vehicle?.lidarType?.startsWith('multi')) {
+                    pathFileIds = [vehicle.id === 3 ? 253 : 254];
+                }
                 if (vehicle && vehicle.color) {
                     // 转换颜色格式：rgb(r, g, b) -> #RRGGBB
                     vehicleColor = this.convertColorToHex(vehicle.color);
@@ -933,51 +957,6 @@ class SocketManager {
         }
     }
 
-    /**
-     * 处理沙盘红绿灯状态协议（0x3001）
-     * @param {number} carId - 车辆ID（沙盘消息此参数无效，可忽略）
-     * @param {Object} parsed - 解析后的红绿灯状态数据
-     * @param {number} timestamp - 时间戳
-     */
-    async handleTrafficLightStatus(carId, parsed, timestamp) {
-        try {
-            if (!parsed) {
-                socketLogger.error(`红绿灯状态数据为空`);
-                return;
-            }
-
-            // 从解析数据中提取两组红绿灯的状态
-            const lights = parsed.lights || [];
-            
-            if (lights.length < 2) {
-                socketLogger.warn(`红绿灯状态数据不完整，需要2组数据，实际收到: ${lights.length}组`);
-                return;
-            }
-
-            socketLogger.info(
-                `收到红绿灯状态 - ` +
-                `1组(8个): ${SANDBOX_TRAFFIC_LIGHT_PROTOCOL.COLOR_NAMES[lights[1].color] || '未知'} ${lights[1].remaining}秒, ` +
-                `2组(7个): ${SANDBOX_TRAFFIC_LIGHT_PROTOCOL.COLOR_NAMES[lights[0].color] || '未知'} ${lights[0].remaining}秒`
-            );
-
-            // 检查红绿灯管理器是否已初始化
-            if (!isTrafficLightManagerInitialized()) {
-                socketLogger.warn('红绿灯管理器未初始化，跳过更新');
-                return;
-            }
-
-            // 🔧 修复：交换1组和2组的数据对应关系
-            // lights[0] -> 2组（7个红绿灯）-> groupIndex = 0
-            // lights[1] -> 1组（8个红绿灯）-> groupIndex = 1
-            updateTrafficLightGroup(1, lights[1].color, lights[1].remaining);
-            updateTrafficLightGroup(0, lights[0].color, lights[0].remaining);
-
-        } catch (error) {
-            socketLogger.error(`处理红绿灯状态失败:`, error);
-            socketLogger.error(`错误详情: ${error.message || '未知错误'}`);
-            socketLogger.error(`错误堆栈:`, error.stack || '无堆栈信息');
-        }
-    }
 
     /**
      * 发送车辆路径显示控制指令
@@ -1101,13 +1080,7 @@ class SocketManager {
     }
 
     getSelectedVehicleId() {
-        if (typeof window !== 'undefined') {
-            const carStore = window.__pinia?.stores?.car || null
-            if (carStore?.selectedCarId) {
-                return parseVehicleId(carStore.selectedCarId)
-            }
-        }
-        return 0
+        return parseVehicleId(this.ensureCarStore()?.selectedCarId, 0);
     }
 
     /**
@@ -1253,9 +1226,9 @@ class SocketManager {
 
         try {
             await invoke('send_sandbox_lighting_control', values);
-            socketLogger.info(`[SandboxLighting] 已发送灯光状态: 停车抬杆=${barrier}, 环境=${ambient}, 建筑=${building}, 路灯=${street}`);
+            socketLogger.info(`[SandboxLighting] 已发送沙盘控制指令: 停车抬杆=${barrier}, 环境=${ambient}, 建筑=${building}, 路灯=${street}`);
         } catch (error) {
-            socketLogger.error('发送沙盘灯光控制指令失败:', error);
+            socketLogger.error('发送沙盘设备控制指令失败:', error);
             throw error;
         }
     }

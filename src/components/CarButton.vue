@@ -17,7 +17,7 @@
                 class="btn control-btn emergency-btn"
                 @click="emergencyBrake()"
             >
-                <fa icon="exclamation-triangle" /> 紧急制动
+                <fa icon="exclamation-triangle" /> 临时制动 2 秒
             </button>
         </div>
     </div>
@@ -106,7 +106,7 @@ import { ElDialog, ElButton } from 'element-plus';
 import { socketManager } from '@/utils/socketManager.js';
 import { useCarStore } from '@/stores/car.js';
 import { startPoseSelectionMode, stopPoseSelectionMode } from '@/components/Scene3D/index.js';
-import { modelToVehicleCoordinates, applyOffsetToSend } from '@/utils/coordinateTransform.js';
+import { mapPoint } from '@/utils/coordinateTransform.js';
 import Toast from '@/utils/toast.js';
 
 const carStore = useCarStore();
@@ -117,7 +117,6 @@ const currentCarId = computed(() => carStore.selectedCarId);
 // 位姿确认对话框状态
 const showPoseDialog = ref(false);
 const selectedPoseData = ref(null);  // 用于显示（车辆坐标系）
-const selectedPoseModelData = ref(null);  // 用于发送（模型坐标系）
 const selectedVehicleId = ref(null);
 
 // 显示成功或失败消息，持续时间3秒
@@ -173,7 +172,7 @@ const stopCar = async () => {
 
     try {
         await socketManager.stopVehicle(vehicleId);
-        showMsg(true, `车辆${vehicleId}停止指令发送成功`);
+        showMsg(true, `车辆${vehicleId}停止指令已发送，点击启动解除`);
     } catch (error) {
         console.error('停止车辆失败:', error);
         showMsg(false, '停止车辆失败: ' + error.message);
@@ -210,15 +209,7 @@ const showPoseConfirmDialog = (vehicleId, pose) => {
     // 停止位姿选择模式
     stopPoseSelectionMode();
     
-    // 保存模型坐标（用于发送协议）
-    selectedPoseModelData.value = {
-        x: pose.x,
-        z: pose.z,
-        orientation: pose.orientation  // 弧度
-    };
-    
-    // 转换为车辆坐标系用于显示
-    const vehicleCoords = modelToVehicleCoordinates(pose.x, pose.z);
+    const vehicleCoords = mapPoint(pose.x, pose.z);
     selectedPoseData.value = {
         x: vehicleCoords.x,  // 车辆坐标系 X (0-6.0m)
         z: vehicleCoords.y,  // 车辆坐标系 Y (0-5.0m)，显示为Z
@@ -236,17 +227,8 @@ const showPoseConfirmDialog = (vehicleId, pose) => {
 
 // 确认位姿初始化
 const confirmPoseInitialization = () => {
-    // 使用模型坐标发送给车辆（需要转换为车辆坐标系）
-    const modelPose = selectedPoseModelData.value;
-    const vehicleId = selectedVehicleId.value;
-    
-    // 转换为车辆坐标系
-    const vehicleCoords = modelToVehicleCoordinates(modelPose.x, modelPose.z);
-    
-    // 应用偏移量（发送坐标减偏移量）
-    const finalCoords = applyOffsetToSend(vehicleCoords.x, vehicleCoords.y);
-    
-    executePoseInitialization(vehicleId, finalCoords.x, finalCoords.y, modelPose.orientation);
+    const { x, z, orientation } = selectedPoseData.value;
+    executePoseInitialization(selectedVehicleId.value, x, z, orientation);
     showPoseDialog.value = false;
 };
 
@@ -270,7 +252,6 @@ const reselectPose = () => {
 const cancelPoseSelection = () => {
     showPoseDialog.value = false;
     selectedPoseData.value = null;
-    selectedPoseModelData.value = null;
     selectedVehicleId.value = null;
 };
 
@@ -301,10 +282,10 @@ const emergencyBrake = async () => {
 
     try {
         await socketManager.emergencyBrake(vehicleId);
-        showMsg(true, `车辆${vehicleId}紧急制动指令发送成功`);
+        showMsg(true, `车辆${vehicleId}临时制动指令已发送，2 秒后自动解除`);
     } catch (error) {
-        console.error('紧急制动失败:', error);
-        showMsg(false, '紧急制动失败: ' + error.message);
+        console.error('临时制动 2 秒失败:', error);
+        showMsg(false, '临时制动 2 秒失败: ' + error.message);
     }
 };
 

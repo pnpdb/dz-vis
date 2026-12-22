@@ -240,6 +240,7 @@ pub enum ParsedProtocolData {
     SandboxLighting(SandboxLightingData),
     /// 沙盘红绿灯状态
     SandboxTrafficLightStatus(SandboxTrafficLightStatusData),
+    SandboxGateStatus(u16),
 }
 
 /// 出租车订单数据
@@ -457,6 +458,8 @@ impl ProtocolConstants {
 /// 协议错误类型
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
+    #[error("无效的道闸输出位: {0:#06x}")]
+    InvalidGateMask(u16),
     #[error("数据长度不足: 需要 {required} 字节，实际 {actual} 字节")]
     InsufficientData { required: usize, actual: usize },
     
@@ -490,7 +493,16 @@ pub enum ProtocolError {
 /// 消息类型映射
 pub struct MessageTypes;
 
+pub fn validate_gate_mask(mask: u16) -> Result<(), ProtocolError> {
+    if mask & !0x804f != 0 {
+        return Err(ProtocolError::InvalidGateMask(mask));
+    }
+    Ok(())
+}
+
 impl MessageTypes {
+    pub const SANDBOX_TIDAL_STATUS: u16 = 0x3003;
+    pub const SANDBOX_GATE_STATUS: u16 = 0x3002;
     // 接收消息类型（从车辆接收）
     pub const HEARTBEAT: u16 = 0x0001;
     pub const VEHICLE_INFO: u16 = 0x0002;
@@ -518,6 +530,8 @@ impl MessageTypes {
             Self::VEHICLE_CAMERA_TOGGLE => "车辆摄像头开关",
             Self::SANDBOX_LIGHTING_CONTROL => "沙盘灯光控制",
             Self::SANDBOX_TRAFFIC_LIGHT_STATUS => "沙盘红绿灯状态",
+            Self::SANDBOX_TIDAL_STATUS => "潮汐车道状态",
+            Self::SANDBOX_GATE_STATUS => "沙盘道闸输出",
             _ => "未知类型",
         }
     }
@@ -537,6 +551,8 @@ impl MessageTypes {
                 | Self::VEHICLE_CAMERA_TOGGLE
                 | Self::SANDBOX_LIGHTING_CONTROL
                 | Self::SANDBOX_TRAFFIC_LIGHT_STATUS
+                | Self::SANDBOX_TIDAL_STATUS
+                | Self::SANDBOX_GATE_STATUS
         )
     }
 }

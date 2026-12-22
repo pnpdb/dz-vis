@@ -267,6 +267,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sandbox_frames_can_be_interleaved_and_split() {
+        let snapshots = [(0x3001, vec![1, 13, 2, 10]), (0x3002, vec![0x4f, 0x80]),
+                         (0x3001, vec![1, 3, 3, 3]), (0x3002, vec![0, 0])];
+        let stream: Vec<u8> = snapshots.iter().flat_map(|(kind, data)| build_message(*kind, data)).collect();
+        for split in 0..=stream.len() {
+            let mut parser = ProtocolParser::new();
+            let mut decoded = Vec::new();
+            for part in [&stream[..split], &stream[split..]] {
+                parser.feed_data(part);
+                while let Some(frame) = parser.try_parse_message().unwrap() {
+                    decoded.push((frame.message_type, frame.data));
+                }
+            }
+            assert_eq!(decoded, snapshots);
+        }
+    }
+
+    #[test]
     fn test_build_and_parse_message() {
         let test_data = b"Hello, World!";
         let packet = build_message(0x0001, test_data);

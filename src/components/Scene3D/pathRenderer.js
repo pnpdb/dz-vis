@@ -403,7 +403,9 @@ export function trimVehiclePath(vehicleId, vehiclePosition, vehicleOrientation, 
         // 计算欧氏距离
         const dx = point.x - vehiclePosition.x;
         const dz = point.z - vehiclePosition.z;
-        const distance = Math.sqrt(dx * dx + dz * dz);
+        // 桥上桥下可能共用 XY，按车端离地高度区分楼层
+        const dh = Number.isFinite(vehiclePosition.elevation) ? point.elevation - vehiclePosition.elevation : 0;
+        const distance = Math.hypot(dx, dz, dh);
         
         if (distance < minDistance) {
             minDistance = distance;
@@ -418,7 +420,7 @@ export function trimVehiclePath(vehicleId, vehiclePosition, vehicleOrientation, 
     }
     
     // 额外的安全检查：如果最近距离太大，说明车辆可能偏离路径
-    const maxDeviationDistance = 10.0; // 增大最大偏离距离（单位），更宽容
+    const maxDeviationDistance = 0.30;
     if (minDistance > maxDeviationDistance) {
         if (isFirstTrim) {
             logger.warn(`车辆 ${vehicleId} 偏离路径过远 (${minDistance.toFixed(2)}m)`);

@@ -689,81 +689,44 @@ impl VehicleDatabase {
         self.get_traffic_light_settings().await
     }
 
-    /// 创建出租车订单
-    pub async fn create_taxi_order(&self, request: CreateTaxiOrderRequest) -> Result<TaxiOrder, sqlx::Error> {
-        let now = Utc::now().to_rfc3339();
-        
-        let row = sqlx::query(
-            r#"
-            INSERT INTO taxi_orders (order_id, start_x, start_y, start_z, end_x, end_y, end_z, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING id, order_id, start_x, start_y, start_z, end_x, end_y, end_z, assigned_vehicle_id, created_at, updated_at
-            "#
-        )
-        .bind(&request.order_id)
-        .bind(request.start_x)
-        .bind(request.start_y)
-        .bind(request.start_z)
-        .bind(request.end_x)
-        .bind(request.end_y)
-        .bind(request.end_z)
-        .bind(&now)
-        .bind(&now)
-        .fetch_one(&self.pool)
-        .await?;
-
-        Ok(TaxiOrder {
-            id: row.get("id"),
-            order_id: row.get("order_id"),
-            start_x: row.get("start_x"),
-            start_y: row.get("start_y"),
-            start_z: row.get("start_z"),
-            end_x: row.get("end_x"),
-            end_y: row.get("end_y"),
-            end_z: row.get("end_z"),
-            assigned_vehicle_id: row.get("assigned_vehicle_id"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
+    pub async fn create_taxi_order(&self, request: CreateTaxiOrderRequest) -> Result<(), sqlx::Error> {
+        self.insert_taxi_order(&request, None).await
     }
 
-    /// 保存出租车订单（包含分配的车辆ID）
-    pub async fn save_taxi_order(&self, order_id: &str, assigned_vehicle_id: i32, start_x: f64, start_y: f64, start_z: f64, end_x: f64, end_y: f64, end_z: f64) -> Result<TaxiOrder, sqlx::Error> {
+    pub async fn save_taxi_order(&self, order_id: &str, assigned_vehicle_id: i32, start_x: f64, start_y: f64, start_z: f64, end_x: f64, end_y: f64, end_z: f64) -> Result<(), sqlx::Error> {
+        let request = CreateTaxiOrderRequest {
+            order_id: order_id.to_owned(),
+            start_x, start_y, start_z, end_x, end_y, end_z,
+        };
+        self.insert_taxi_order(&request, Some(assigned_vehicle_id)).await
+    }
+
+    // 发送端只关心是否写入成功。SQLite 的 RETURNING 可能把地面高度 0 返回成整数
+    async fn insert_taxi_order(
+        &self,
+        order: &CreateTaxiOrderRequest,
+        vehicle_id: Option<i32>,
+    ) -> Result<(), sqlx::Error> {
         let now = Utc::now().to_rfc3339();
-        
-        let row = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO taxi_orders (order_id, start_x, start_y, start_z, end_x, end_y, end_z, assigned_vehicle_id, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING id, order_id, start_x, start_y, start_z, end_x, end_y, end_z, assigned_vehicle_id, created_at, updated_at
-            "#
+            "#,
         )
-        .bind(order_id)
-        .bind(start_x)
-        .bind(start_y)
-        .bind(start_z)
-        .bind(end_x)
-        .bind(end_y)
-        .bind(end_z)
-        .bind(assigned_vehicle_id)
+        .bind(&order.order_id)
+        .bind(order.start_x)
+        .bind(order.start_y)
+        .bind(order.start_z)
+        .bind(order.end_x)
+        .bind(order.end_y)
+        .bind(order.end_z)
+        .bind(vehicle_id)
         .bind(&now)
         .bind(&now)
-        .fetch_one(&self.pool)
+        .execute(&self.pool)
         .await?;
-
-        Ok(TaxiOrder {
-            id: row.get("id"),
-            order_id: row.get("order_id"),
-            start_x: row.get("start_x"),
-            start_y: row.get("start_y"),
-            start_z: row.get("start_z"),
-            end_x: row.get("end_x"),
-            end_y: row.get("end_y"),
-            end_z: row.get("end_z"),
-            assigned_vehicle_id: row.get("assigned_vehicle_id"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
+        Ok(())
     }
 
     /// 获取所有出租车订单
@@ -777,17 +740,17 @@ impl VehicleDatabase {
         let mut orders = Vec::new();
         for row in rows {
             orders.push(TaxiOrder {
-                id: row.get("id"),
-                order_id: row.get("order_id"),
-                start_x: row.get("start_x"),
-                start_y: row.get("start_y"),
-                start_z: row.get("start_z"),
-                end_x: row.get("end_x"),
-                end_y: row.get("end_y"),
-                end_z: row.get("end_z"),
-                assigned_vehicle_id: row.get("assigned_vehicle_id"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
+                id: row.try_get("id")?,
+                order_id: row.try_get("order_id")?,
+                start_x: row.try_get("start_x")?,
+                start_y: row.try_get("start_y")?,
+                start_z: row.try_get("start_z")?,
+                end_x: row.try_get("end_x")?,
+                end_y: row.try_get("end_y")?,
+                end_z: row.try_get("end_z")?,
+                assigned_vehicle_id: row.try_get("assigned_vehicle_id")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
             });
         }
 
@@ -1362,6 +1325,44 @@ impl VehicleDatabase {
             log::info!("已初始化默认菜单可见性设置");
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod taxi_database_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn taxi_ground_bridge_and_duplicate() -> Result<(), sqlx::Error> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:").await?;
+        let db = VehicleDatabase { pool };
+        // 现场数据库在旧表末尾追加了两个高度字段
+        sqlx::query("CREATE TABLE taxi_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL UNIQUE,
+            start_x REAL NOT NULL, start_y REAL NOT NULL, end_x REAL NOT NULL, end_y REAL NOT NULL,
+            assigned_vehicle_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )").execute(&db.pool).await?;
+        db.init_tables().await?;
+        db.save_taxi_order("ground", 1, 2.92126, 2.29879, 0.0, 4.44306, 0.32506, 0.0).await?;
+        assert!(db.save_taxi_order("ground", 1, 0., 0., 0., 0., 0., 0.).await.is_err());
+        db.save_taxi_order("bridge", 2, 1., 2., 0.25, 3., 4., 0.0).await?;
+        db.create_taxi_order(CreateTaxiOrderRequest {
+            order_id: "broadcast".into(),
+            start_x: 1., start_y: 0., start_z: 0., end_x: 0., end_y: 2., end_z: 0.3,
+        }).await?;
+        let rows = db.get_all_taxi_orders().await?;
+        assert_eq!(rows.len(), 3);
+        for (id, vehicle, start, end) in [
+            ("ground", Some(1), 0.0, 0.0),
+            ("bridge", Some(2), 0.25, 0.0),
+            ("broadcast", None, 0.0, 0.3),
+        ] {
+            let row = rows.iter().find(|row| row.order_id == id).unwrap();
+            assert_eq!((row.assigned_vehicle_id, row.start_z, row.end_z), (vehicle, start, end));
+        }
         Ok(())
     }
 }

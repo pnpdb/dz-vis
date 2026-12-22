@@ -60,6 +60,7 @@ impl ProtocolParser {
             MessageTypes::DATA_RECORDING => self.parse_data_recording(data),
             MessageTypes::CONSTRUCTION_MARKER => self.parse_construction_marker(data),
             MessageTypes::SANDBOX_TRAFFIC_LIGHT_STATUS => self.parse_sandbox_traffic_light_status(data),
+            MessageTypes::SANDBOX_GATE_STATUS => Self::parse_gate_status(data),
             _ => {
                 // 记录未知消息类型到日志（不发送到前端）
                 log::warn!(
@@ -318,6 +319,14 @@ impl ProtocolParser {
         Ok(ParsedProtocolData::ConstructionMarker(construction_marker))
     }
 
+    fn parse_gate_status(data: &[u8]) -> Result<ParsedProtocolData, ProtocolError> {
+        let bytes = data.try_into()
+            .map_err(|_| ProtocolError::InvalidPayloadLength { length: data.len() })?;
+        let mask = u16::from_le_bytes(bytes);
+        validate_gate_mask(mask)?;
+        Ok(ParsedProtocolData::SandboxGateStatus(mask))
+    }
+
     /// 解析沙盘红绿灯状态协议
     fn parse_sandbox_traffic_light_status(&mut self, data: &[u8]) -> Result<ParsedProtocolData, ProtocolError> {
         // 协议格式：每组2字节（1字节颜色 + 1字节倒计时），2组共4字节
@@ -341,19 +350,11 @@ impl ProtocolParser {
             let remaining = data[offset + 1];  // 1字节倒计时
             
             lights.push(SandboxTrafficLightState {
-                index: i as u8,  // 0 = 1组(6个红绿灯), 1 = 2组(2个红绿灯)
+                index: i as u8,  // 线上顺序为 H、L
                 color,
                 remaining,
             });
         }
-
-        log::info!(
-            "解析红绿灯状态: 组0(1组-6个灯)={}/{}, 组1(2组-2个灯)={}/{}",
-            lights[0].color,
-            lights[0].remaining,
-            lights[1].color,
-            lights[1].remaining
-        );
 
         Ok(ParsedProtocolData::SandboxTrafficLightStatus(SandboxTrafficLightStatusData { lights }))
     }
@@ -460,6 +461,18 @@ mod tests {
         assert!(result.success);
     }
     
+    #[test]
+    fn gate_status_rejects_invalid_frames() {
+        let mut parser = ProtocolParser::new(false);
+        let ty = MessageTypes::SANDBOX_GATE_STATUS;
+        assert!(matches!(parser.parse_protocol(ty, &[0x4f, 0x80]).data,
+                         Some(ParsedProtocolData::SandboxGateStatus(0x804f))));
+        assert!(parser.parse_protocol(ty, &[0, 0]).success);
+        for bad in [&[1][..], &[0, 0, 0], &[0, 0x40], &[0x10, 0]] {
+            assert!(!parser.parse_protocol(ty, bad).success);
+        }
+    }
+
     #[test]
     fn test_insufficient_data() {
         let mut parser = ProtocolParser::new(false);

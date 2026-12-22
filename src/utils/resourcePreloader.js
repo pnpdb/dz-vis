@@ -5,6 +5,7 @@
 
 import { logger } from '@/utils/logger';
 import { TIMING } from '@/constants';
+import { SANDBOX_MODEL_URL } from '@/components/Scene3D/sandboxModel.js';
 
 /**
  * 预加载图片
@@ -133,7 +134,7 @@ export async function preloadCriticalResources() {
     // 2. 预加载3D模型
     const critical3DModels = [
         '/models/car.glb',
-        '/models/sandbox-dz-mr.glb',
+        SANDBOX_MODEL_URL,
     ];
 
     try {

@@ -4,13 +4,12 @@
  * 坐标系说明：
  * 1. 车辆坐标系（协议坐标系）：
  *    - 原点在左下角 (0, 0)
- *    - X轴：0 → 5.496m（向右为正，实物沙盘物理尺寸）
- *    - Y轴：0 → 4.0m（向上为正，对应模型Z轴变小）
+ *    - X轴：0 → 5.88m（向右为正，CAD 围挡内侧宽度）
+ *    - Y轴：0 → 4.88m（向上为正，对应模型 Z 轴变小）
  * 
- * 2. 沙盘模型坐标系（Three.js世界坐标）：
- *    - 原点在中心 (0, 0, 0)
- *    - X轴：-3.0 → +3.0（向右为正）
- *    - Z轴：+2.5 → -2.5（向前为正，注意方向相反）
+ * 2. 沙盘模型坐标系（Three.js 局部坐标）：
+ *    - X 向右为正，Z 向前递减
+ *    - 平面边界在模型加载后由围挡内沿更新
  */
 
 // ============ 常量定义 ============
@@ -20,8 +19,8 @@
  * 车辆坐标系的范围：X: 0 → width, Y: 0 → depth
  */
 export const LOGICAL_DIMENSIONS = {
-    width: 5.496,   // X轴总宽度（米）- 实物沙盘物理尺寸
-    depth: 4.0      // Z轴总深度（米）- 实物沙盘物理尺寸
+    width: 5.88,    // 太原 CAD 围挡内净宽（米），待现场 AMCL 地图复核
+    depth: 4.88
 };
 
 /**
@@ -51,7 +50,7 @@ export const SANDBOX_DIMENSIONS = LOGICAL_DIMENSIONS;
 
 /**
  * 更新沙盘动态包围盒（从实际模型计算）
- * 应该使用整个沙盘模型（包括底座）的包围盒
+ * 平面范围对应围挡内沿。
  * @param {Object} bounds - 包围盒信息 {min: {x, z}, max: {x, z}, scale: number}
  */
 export function updateSandboxBounds(bounds) {
@@ -91,9 +90,9 @@ export function updateSandboxBounds(bounds) {
     const localMinZ = dynamicSandboxBounds.minZ / dynamicSandboxBounds.scale;
     const localMaxZ = dynamicSandboxBounds.maxZ / dynamicSandboxBounds.scale;
     console.log(`  客户端(0,0) 应该映射到局部左下角: (${localMinX.toFixed(3)}, ${localMaxZ.toFixed(3)})`);
-    console.log(`  客户端(6,0) 应该映射到局部右下角: (${localMaxX.toFixed(3)}, ${localMaxZ.toFixed(3)})`);
-    console.log(`  客户端(0,5) 应该映射到局部左上角: (${localMinX.toFixed(3)}, ${localMinZ.toFixed(3)})`);
-    console.log(`  客户端(6,5) 应该映射到局部右上角: (${localMaxX.toFixed(3)}, ${localMinZ.toFixed(3)})`);
+    console.log(`  客户端(${LOGICAL_DIMENSIONS.width},0) 应该映射到局部右下角: (${localMaxX.toFixed(3)}, ${localMaxZ.toFixed(3)})`);
+    console.log(`  客户端(0,${LOGICAL_DIMENSIONS.depth}) 应该映射到局部左上角: (${localMinX.toFixed(3)}, ${localMinZ.toFixed(3)})`);
+    console.log(`  客户端(${LOGICAL_DIMENSIONS.width},${LOGICAL_DIMENSIONS.depth}) 应该映射到局部右上角: (${localMaxX.toFixed(3)}, ${localMinZ.toFixed(3)})`);
 }
 
 /**
@@ -105,11 +104,11 @@ export function getSandboxBounds() {
 }
 
 /**
- * 车位中心点坐标（单位：米）
+ * 太原车位中心，地图坐标减去两边各 13 cm 的栅格边框，换算到围挡内沿
  */
 export const PARKING_SLOTS = {
-    1: { x: 3.206, y: 1.632, z: 0 },  // 1号车位
-    2: { x: 3.532, y: 1.632, z: 0 }   // 2号车位
+    1: { x: 4.553860, y: 3.734470, z: 0 },  // 上方
+    2: { x: 4.553860, y: 3.375833, z: 0 }   // 下方
 };
 
 // ============ 全局坐标偏移量管理 ============
@@ -182,7 +181,7 @@ export function applyOffsetToSend(x, y) {
 export function vehicleToModelCoordinates(vehicleX, vehicleY) {
     // 生产环境优化：简化验证，避免性能开销
     // 只在开发环境进行详细验证
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
         // 参数验证（健壮性优化）
         if (typeof vehicleX !== 'number' || typeof vehicleY !== 'number') {
             console.error('坐标转换参数必须为数字:', { vehicleX, vehicleY });
@@ -217,7 +216,7 @@ export function vehicleToModelCoordinates(vehicleX, vehicleY) {
     const localZ = worldZ / dynamicSandboxBounds.scale;
     
     // 开发环境下输出详细的转换信息（每5秒最多输出一次，避免刷屏）
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
         const now = Date.now();
         if (!vehicleToModelCoordinates._lastLog || now - vehicleToModelCoordinates._lastLog > 5000) {
             const clamped = (clampedX !== vehicleX || clampedY !== vehicleY);
@@ -225,7 +224,7 @@ export function vehicleToModelCoordinates(vehicleX, vehicleY) {
             console.log(`   客户端(${vehicleX.toFixed(3)}, ${vehicleY.toFixed(3)})${clamped ? ` → 限制后(${clampedX.toFixed(3)}, ${clampedY.toFixed(3)})` : ''}`);
             console.log(`   → 世界坐标(${worldX.toFixed(3)}, ${worldZ.toFixed(3)})`);
             console.log(`   → 沙盘局部坐标(${localX.toFixed(3)}, ${localZ.toFixed(3)})`);
-            console.log(`   📦 沙盘局部边界: X[-3.0 ~ 3.0], Z[-2.5 ~ 2.5]`);
+            console.log(`   📦 沙盘局部边界: X[${dynamicSandboxBounds.minX.toFixed(3)} ~ ${dynamicSandboxBounds.maxX.toFixed(3)}], Z[${dynamicSandboxBounds.minZ.toFixed(3)} ~ ${dynamicSandboxBounds.maxZ.toFixed(3)}]`);
             vehicleToModelCoordinates._lastLog = now;
         }
     }
@@ -234,12 +233,11 @@ export function vehicleToModelCoordinates(vehicleX, vehicleY) {
 }
 
 /**
- * 车位中心点坐标（模型坐标系，预计算）
- * 注意：必须在 vehicleToModelCoordinates 函数定义之后初始化
+ * 模型异步加载，选位时按当前包围盒和缩放计算局部坐标
  */
 export const PARKING_SLOTS_MODEL = {
-    1: vehicleToModelCoordinates(PARKING_SLOTS[1].x, PARKING_SLOTS[1].y),
-    2: vehicleToModelCoordinates(PARKING_SLOTS[2].x, PARKING_SLOTS[2].y)
+    get 1() { return vehicleToModelCoordinates(PARKING_SLOTS[1].x, PARKING_SLOTS[1].y); },
+    get 2() { return vehicleToModelCoordinates(PARKING_SLOTS[2].x, PARKING_SLOTS[2].y); }
 };
 
 /**
@@ -250,7 +248,7 @@ export const PARKING_SLOTS_MODEL = {
  */
 export function modelToVehicleCoordinates(localX, localZ) {
     // 参数验证（只在开发环境）
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
         if (typeof localX !== 'number' || typeof localZ !== 'number') {
             console.error('坐标转换参数必须为数字:', { localX, localZ });
             return { x: 0, y: 0 };
@@ -272,11 +270,11 @@ export function modelToVehicleCoordinates(localX, localZ) {
     const vehicleY = ((dynamicSandboxBounds.maxZ - worldZ) / dynamicSandboxBounds.depth) * LOGICAL_DIMENSIONS.depth;
     
     // 只在开发环境进行详细验证
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
         // 验证转换结果是否在合理范围内
         if (vehicleX < -0.1 || vehicleX > LOGICAL_DIMENSIONS.width + 0.1 ||
             vehicleY < -0.1 || vehicleY > LOGICAL_DIMENSIONS.depth + 0.1) {
-            console.warn(`坐标转换结果超出范围: 模型坐标(${modelX.toFixed(3)}, ${modelZ.toFixed(3)}) → 车辆坐标(${vehicleX.toFixed(3)}, ${vehicleY.toFixed(3)})`);
+            console.warn('模型坐标超出沙盘范围', localX, localZ);
             console.warn(`   期望范围: X(0-${LOGICAL_DIMENSIONS.width}), Y(0-${LOGICAL_DIMENSIONS.depth})`);
         }
     }
@@ -299,47 +297,17 @@ export function calculateDistance(x1, y1, x2, y2) {
     return Math.sqrt(dx * dx + dy * dy);
 }
 
-/**
- * 查找离指定点最近的空闲车位
- * @param {number} modelX - 点击位置的模型X坐标
- * @param {number} modelZ - 点击位置的模型Z坐标
- * @param {Function} isSlotOccupied - 检查车位是否被占用的函数 (slotId) => boolean
- * @returns {{slotId: number, distance: number} | null} 最近的空闲车位，或null（如果都被占用）
- */
-export function findNearestFreeSlot(modelX, modelZ, isSlotOccupied) {
-    console.log(`🔍 查找最近车位 - 点击位置: (${modelX.toFixed(3)}, ${modelZ.toFixed(3)})`);
-    console.log('车位坐标（模型系）:', PARKING_SLOTS_MODEL);
-    
-    const slots = [];
-    
-    // 遍历所有车位
-    for (const [slotId, modelCoords] of Object.entries(PARKING_SLOTS_MODEL)) {
-        const id = Number(slotId);
-        
-        console.log(`   检查车位${id}: (${modelCoords.x.toFixed(3)}, ${modelCoords.z.toFixed(3)})`);
-        
-        // 检查是否被占用
-        if (isSlotOccupied(id)) {
-            console.log(`   车位${id}已被占用`);
-            continue;
+// 选位按 CAD 白线外沿计算，只向车辆发送编号，后轴偏移由车端处理
+export function parkingSlotAt(modelX, modelZ) {
+    if (!Number.isFinite(modelX) || !Number.isFinite(modelZ)) return null;
+    const point = modelToVehicleCoordinates(modelX, modelZ);
+    for (const [id, center] of Object.entries(PARKING_SLOTS)) {
+        if (Math.abs(point.x - center.x) <= 0.383 / 2 &&
+            Math.abs(point.y - center.y) <= 0.239 / 2) {
+            return Number(id);
         }
-        
-        // 计算距离
-        const distance = calculateDistance(modelX, modelZ, modelCoords.x, modelCoords.z);
-        console.log(`   车位${id}空闲，距离: ${distance.toFixed(3)}m`);
-        slots.push({ slotId: id, distance, coords: modelCoords });
     }
-    
-    // 如果没有空闲车位
-    if (slots.length === 0) {
-        console.log('没有空闲车位');
-        return null;
-    }
-    
-    // 按距离排序，返回最近的
-    slots.sort((a, b) => a.distance - b.distance);
-    console.log(`找到最近的空闲车位: ${slots[0].slotId}号，距离: ${slots[0].distance.toFixed(3)}m`);
-    return slots[0];
+    return null;
 }
 
 /**
@@ -361,10 +329,7 @@ export function isWithinBounds(vehicleX, vehicleY) {
  * @returns {{x: number, y: number}} 百分比位置 {x: 0-100, y: 0-100}
  */
 export function vehicleToMapPercent(vehicleX, vehicleY) {
-    // 生产环境优化：快速转换，跳过验证
-    // 转换为百分比
-    // X轴：0m -> 0%, 6.0m -> 100%
-    // Y轴：0m -> 100% (底部), 5.0m -> 0% (顶部) - 注意Y轴方向相反
+    // 输入已换算到围挡内侧，左下角为原点，图片纵坐标从顶部算起
     const xPercent = (vehicleX / LOGICAL_DIMENSIONS.width) * 100;
     const yPercent = 100 - (vehicleY / LOGICAL_DIMENSIONS.depth) * 100;
     
@@ -403,3 +368,17 @@ for (const [id, vehicleCoords] of Object.entries(PARKING_SLOTS)) {
     console.log(`    模型坐标: X=${modelCoords.x.toFixed(5)}m, Z=${modelCoords.z.toFixed(5)}m`);
 }
 
+
+
+// 图标底端落在围挡内局部坐标，ROS 地图原点还要算上地图边框
+export function mapPoint(x, z) {
+    const local = modelToVehicleCoordinates(x, z);
+    return applyOffsetToSend(local.x, local.y);
+}
+
+export function worksPayload(markers) {
+    return markers.map(({ id, modelX, modelZ, map, elevationZ }) => {
+        const point = map ?? mapPoint(modelX, modelZ);
+        return { id, x: point.x, z: point.y, elevationZ };
+    });
+}

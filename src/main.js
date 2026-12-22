@@ -31,6 +31,11 @@ import { destroyScene } from '@/components/Scene3D/index.js';
 import { destroyPathRenderer } from '@/components/Scene3D/pathRenderer.js';
 import { videoStreamManager } from '@/utils/videoStreamManager.js';
 import protocolProcessor from '@/utils/protocolProcessor.js';
+import { choiceOnly } from '@/utils/choiceOnly.js';
+import { preventPageZoom } from '@/utils/touchGestures.js';
+
+const removeZoomGuard = preventPageZoom(window);
+if (import.meta.hot) import.meta.hot.dispose(removeZoomGuard);
 
 // 将 Toast 暴露到 window 对象供全局使用
 window.Toast = Toast;
@@ -70,6 +75,7 @@ if (Environment.isTauri()) {
 window.socketManager = socketManager;
 
 const app = createApp(App);
+app.directive('choice-only', choiceOnly);
 
 // 安装统一的全局错误处理器
 setupGlobalErrorHandler(app);

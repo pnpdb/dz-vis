@@ -8,6 +8,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { Box3, Group, Sprite, SpriteMaterial, CanvasTexture, Color, MeshStandardMaterial, Vector3 } from 'three';
 import { validateVehicleId, validatePosition, validateOrientation } from '@/utils/validation.js';
 import { disposeObject3D } from '@/utils/resourceCleanup.js';
+import { alignVehicleSurface } from './vehicleSurface.js';
 
 
 // 车辆模型存储
@@ -25,7 +26,6 @@ const POSITION_THRESHOLD = 0.0001;  // 位置变化阈值（米），小于此�
 const ROTATION_THRESHOLD = 0.001;   // 旋转变化阈值（弧度），小于此值不更新
 
 // 性能优化：包围盒缓存
-let cachedSandboxBox = null;  // 缓存的沙盘包围盒
 let cachedCarTemplateBox = null;  // 缓存的车辆模板包围盒
 
 // 性能优化：DRACOLoader 单例复用
@@ -56,9 +56,8 @@ const INTERPOLATION_CONFIG = {
 };
 
 /**
- * 高度计算桩函数（旧高架桥区域逻辑已移除，Z 和 pitch 现在直接来自车辆协议）
+ * 二维施工标记和选点默认放在地面，车辆贴地由 vehicleSurface 单独计算
  * 保留导出签名以兼容施工标记、路径等模块的调用
- * @deprecated 使用协议中的 position.z 和 pitch 代替
  */
 export const calculateVehicleElevation = () => {
     return { height: 0, pitchAngle: 0, region: 'ground' };
@@ -96,7 +95,6 @@ export const initVehicleManager = (_modelsGroup, _models) => {
 const loadCarModelTemplate = async () => {
     // 如果已经加载完成，检查缓存是否完整
     if (carModelTemplate) {
-        // 修复：如果模板存在但包围盒缓存丢失（比如 clearSandboxCache 被调用），重新计算包围盒
         if (!cachedCarTemplateBox) {
             console.warn('车辆模板包围盒缓存丢失，重新计算...');
             const tempContainer = new Group();
@@ -127,8 +125,7 @@ const loadCarModelTemplate = async () => {
             (gltf) => {
                 carModelTemplate = gltf.scene;
                 
-                // Blender重新导出后沙盘已是米单位，scale=4.5，与旧模型一致
-                // 车辆作为子节点继承沙盘缩放，设置为1即可
+                // 车辆模型使用米单位，作为子节点继承沙盘的显示缩放。
                 carModelTemplate.scale.set(1, 1, 1);
                 
                 // 🔧 关键修复：应用旋转后再计算包围盒
@@ -429,121 +426,9 @@ export const addVehicle = async (vehicleId, position, orientation = 0, color = '
             return null;
         }
         
-        // 查找地面网格并计算道路表面高度（沙盘局部坐标）
-        let roadSurfaceY = 0;
-        if (!cachedSandboxBox) {
-            // 优先使用停车位平面（P1/P2）作为路面参考（精确位于道路表面）
-            const roadSurfaceRefNames = ['P1', 'P2'];
-            const groundMeshNames = ['Standardmaterial206', 'MD_CaoPing', 'Ground', 'Plane', 'Floor', '地面'];
-            let foundGroundMesh = null;
-            let maxArea = 0;
-            let refMesh = null;
-            
-            sandboxModel.traverse((child) => {
-                // P1/P2 可能是任意类型（Mesh、Group、Object3D 等），不限制 isMesh
-                if (!refMesh && roadSurfaceRefNames.some(name => child.name === name)) {
-                    refMesh = child;
-                    console.log(`车辆管理器：找到路面参考对象 "${child.name}" (类型: ${child.type})`);
-                }
-                
-                if (child.isMesh && child.geometry) {
-                    const matchesName = groundMeshNames.some(name => child.name.includes(name));
-                    if (matchesName) {
-                        const box = new Box3().setFromObject(child);
-                        const size = box.getSize(new Vector3());
-                        const area = size.x * size.z;
-                        
-                        if (area > maxArea) {
-                            maxArea = area;
-                            foundGroundMesh = { mesh: child, box };
-                        }
-                    }
-                }
-            });
-            
-            // 优先使用路面参考对象
-            if (refMesh) {
-                const box = new Box3().setFromObject(refMesh);
-                foundGroundMesh = { mesh: refMesh, box };
-                console.log(`车辆管理器：使用 "${refMesh.name}" 作为路面参考, worldBox.max.y=${box.max.y.toFixed(4)}`);
-            }
-            
-            if (foundGroundMesh) {
-                // 将地面顶部的世界坐标转换为沙盘局部坐标
-                const worldBox = foundGroundMesh.box;
-                const worldTopCenter = new Vector3(
-                    (worldBox.min.x + worldBox.max.x) / 2,
-                    worldBox.max.y,  // 地面顶部（世界坐标）
-                    (worldBox.min.z + worldBox.max.z) / 2
-                );
-                const localTopPoint = sandboxModel.worldToLocal(worldTopCenter.clone());
-                roadSurfaceY = localTopPoint.y;  // 局部坐标
-                
-                // 缓存信息（包含世界坐标和局部坐标）
-                cachedSandboxBox = {
-                    worldBox: worldBox,
-                    localY: roadSurfaceY
-                };
-                
-                console.info(`车辆管理器：路面高度 (局部坐标Y) = ${roadSurfaceY.toFixed(4)} (基于: ${foundGroundMesh.mesh.name}, 世界Y: ${worldBox.max.y.toFixed(4)})`);
-            } else {
-                // 如果找不到地面网格，使用整个沙盘的底部（局部坐标）
-                console.warn('车辆管理器：未找到地面网格，使用沙盘底部作为地面高度');
-                const worldBox = new Box3().setFromObject(sandboxModel);
-                const worldBottomCenter = new Vector3(
-                    (worldBox.min.x + worldBox.max.x) / 2,
-                    worldBox.min.y,
-                    (worldBox.min.z + worldBox.max.z) / 2
-                );
-                const localBottomPoint = sandboxModel.worldToLocal(worldBottomCenter);
-                roadSurfaceY = localBottomPoint.y;
-                
-                cachedSandboxBox = {
-                    worldBox: worldBox,
-                    localY: roadSurfaceY
-                };
-            }
-        } else {
-            // 使用缓存的地面高度（局部坐标）
-            roadSurfaceY = cachedSandboxBox.localY;
-        }
-
-        // 计算车辆模型的底部偏移（使用缓存的模板包围盒）
-        const carBottomOffset = cachedCarTemplateBox ? cachedCarTemplateBox.min.y : new Box3().setFromObject(vehicleModel).min.y;
-        
-        // 使用协议中的 Z 坐标作为高程增量
-        const elevationZ = position.elevationZ ?? 0;
-        
-        // 计算车辆最终的Y坐标（局部坐标系）
-        const vehicleY = roadSurfaceY - carBottomOffset + elevationZ;
-        
-        // 设置车辆位置（使用沙盘局部坐标系）
-        vehicleModel.position.set(
-            position.x ?? 0,
-            vehicleY,
-            position.z ?? 0
-        );
-        
-        // 设置车辆仰角（来自四元数 pitch）
-        const safePitch = typeof pitch === 'number' ? pitch : 0;
-        vehicleModel.rotation.x = safePitch;
-        
-        console.log(`🚗 车辆 ${vehicleId} 位置设置:`);
-        console.log(`  - 输入位置: (${position.x?.toFixed(3)}, ${position.z?.toFixed(3)})`);
-        console.log(`  - 地面高度 (局部Y): ${roadSurfaceY.toFixed(4)}`);
-        console.log(`  - 车底偏移: ${carBottomOffset.toFixed(4)}`);
-        console.log(`  - 协议 Z 高程: ${elevationZ.toFixed(4)}`);
-        console.log(`  - pitch: ${(safePitch * 180 / Math.PI).toFixed(2)}°`);
-        console.log(`  - 最终位置 (局部): (${vehicleModel.position.x.toFixed(3)}, ${vehicleModel.position.y.toFixed(3)}, ${vehicleModel.position.z.toFixed(3)})`);
-        
-        // 转换为世界坐标并输出（调试用）
-        const worldPos = sandboxModel.localToWorld(vehicleModel.position.clone());
-        console.log(`  - 世界坐标: (${worldPos.x.toFixed(3)}, ${worldPos.y.toFixed(3)}, ${worldPos.z.toFixed(3)})`);
-        console.log(`  - 车辆旋转: yaw=${((orientation) * 180 / Math.PI).toFixed(2)}°, pitch=${(safePitch * 180 / Math.PI).toFixed(2)}°`);
-
-        // 设置车辆朝向（从车辆坐标系角度转换为Three.js rotation.y）
-        const safeOrientation = typeof orientation === 'number' ? orientation : 0;
-        vehicleModel.rotation.y = safeOrientation - Math.PI / 2;
+        vehicleModel.position.set(position.x, 0, position.z);
+        vehicleModel.rotation.y = orientation - Math.PI / 2;
+        alignVehicleSurface(vehicleModel, sandboxModel, cachedCarTemplateBox.min.y, position, pitch);
 
         // 将车辆添加到沙盘模型内部（而不是modelsGroup）
         // 这样车辆就使用沙盘的局部坐标系，和施工标记一致
@@ -554,6 +439,7 @@ export const addVehicle = async (vehicleId, position, orientation = 0, color = '
         // 插值初始化：使用车辆的初始位置，避免从(0,0)开始插值
         if (INTERPOLATION_CONFIG.enabled) {
             vehicleInterpolationData.set(vehicleId, {
+                surfacePosition: position, pitch,
                 targetPosition: { 
                     x: vehicleModel.position.x, 
                     z: vehicleModel.position.z 
@@ -563,9 +449,6 @@ export const addVehicle = async (vehicleId, position, orientation = 0, color = '
         }
 
         console.info(`车辆 ${vehicleId} 已添加到场景`);
-        console.info(`   沙盘局部坐标: X=${vehicleModel.position.x.toFixed(3)}, Y=${vehicleY.toFixed(3)}, Z=${vehicleModel.position.z.toFixed(3)}`);
-        console.info(`   地面高度(局部): ${roadSurfaceY.toFixed(3)}, 车底偏移: ${carBottomOffset.toFixed(3)}`);
-        
         return vehicleModel;
 
     } catch (error) {
@@ -705,6 +588,7 @@ const interpolationUpdateLoop = (currentTime) => {
             needsRender = true;
         }
 
+        const previousYaw = vehicleModel.rotation.y;
         // 朝向插值（处理角度环绕问题）
         if (typeof interpData.targetOrientation === 'number') {
             const targetRot = interpData.targetOrientation - Math.PI / 2;
@@ -722,6 +606,12 @@ const interpolationUpdateLoop = (currentTime) => {
                 vehicleModel.rotation.y += rotDiff * INTERPOLATION_CONFIG.rotationSmooth;
                 needsRender = true;
             }
+        }
+        if (interpData.surfacePosition && (distance > 0 || interpData.surfaceDirty || vehicleModel.rotation.y !== previousYaw)) {
+            alignVehicleSurface(vehicleModel, vehicleModel.parent, cachedCarTemplateBox.min.y,
+                interpData.surfacePosition, interpData.pitch);
+            interpData.surfaceDirty = false;
+            needsRender = true;
         }
     }
 
@@ -784,7 +674,7 @@ const processBatchUpdates = () => {
         }
 
         const { position, orientation, pitch } = updateData;
-
+        const hasPositionUpdate = typeof position?.x === 'number' && typeof position?.z === 'number';
         // 如果启用插值，更新目标位置
         if (INTERPOLATION_CONFIG.enabled) {
             let interpData = vehicleInterpolationData.get(vehicleId);
@@ -799,7 +689,11 @@ const processBatchUpdates = () => {
                 vehicleInterpolationData.set(vehicleId, interpData);
             }
 
-            if (position && typeof position === 'object') {
+            if (hasPositionUpdate) {
+                interpData.surfacePosition = position;
+                interpData.pitch = pitch;
+                interpData.surfaceDirty = true;
+
                 if (typeof position.x === 'number') {
                     interpData.targetPosition.x = position.x;
                 }
@@ -814,29 +708,16 @@ const processBatchUpdates = () => {
         } 
         // 如果未启用插值，直接更新位置
         else {
-            const hasPositionUpdate = position && typeof position === 'object' && 
-                                     typeof position.x === 'number' && 
-                                     typeof position.z === 'number';
-            
             if (hasPositionUpdate) {
                 vehicleModel.position.x = position.x;
                 vehicleModel.position.z = position.z;
-                
-                // 使用协议 Z 坐标作为高程增量，pitch 作为仰角
-                const elevationZ = position.elevationZ ?? 0;
-                if (typeof pitch === 'number') {
-                    vehicleModel.rotation.x = pitch;
-                }
-                
-                if (cachedSandboxBox && cachedCarTemplateBox) {
-                    const roadSurfaceY = cachedSandboxBox.localY;
-                    const carBottomOffset = cachedCarTemplateBox.min.y;
-                    vehicleModel.position.y = (roadSurfaceY - carBottomOffset) + elevationZ;
-                }
             }
 
             if (typeof orientation === 'number') {
                 vehicleModel.rotation.y = orientation - Math.PI / 2;
+            }
+            if (hasPositionUpdate) {
+                alignVehicleSurface(vehicleModel, vehicleModel.parent, cachedCarTemplateBox.min.y, position, pitch);
             }
         }
     }
@@ -1016,13 +897,13 @@ export const debugListAllVehicles = () => {
  * @deprecated 高架桥区域逻辑已移除，Z 和 pitch 现在直接来自车辆协议
  */
 export const debugElevationConfig = () => {
-    console.log('高架桥配置已移除，Z 和 pitch 现在直接来自车辆协议');
+    console.log('多线车辆使用 TY.glb 的 Line199 曲面，协议 Z 用于区分上下层');
     return {};
 };
 
 /** @deprecated */
 export const updateElevationConfig = () => {
-    console.log('高架桥配置已移除，Z 和 pitch 现在直接来自车辆协议');
+    console.log('多线车辆使用 TY.glb 的 Line199 曲面，协议 Z 用于区分上下层');
     return {};
 };
 
@@ -1074,13 +955,3 @@ export const updateInterpolationConfig = (config) => {
     }
     console.info('插值配置已更新:', INTERPOLATION_CONFIG);
 };
-
-/**
- * 清除沙盘缓存（当沙盘模型更换时调用）
- */
-export const clearSandboxCache = () => {
-    cachedSandboxBox = null;
-    cachedCarTemplateBox = null;
-    console.log('车辆管理器：沙盘缓存已清除');
-};
-

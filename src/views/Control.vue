@@ -14,7 +14,7 @@
         <div class="form-group camera-container-group">
             <label class="form-label"><fa icon="video"></fa> 沙盘摄像头</label>
             <div class="flex">
-                <el-select 
+                <el-select v-choice-only
                     v-model="cameraId" 
                     placeholder="请选择相机" 
                     clearable
@@ -73,18 +73,18 @@
                 ><fa icon="traffic-light"></fa> 交通信号控制</label
             >
             <div class="form-item">
-                <label class="item-label">红绿灯编号</label>
-                <el-select 
+                <label class="item-label">配时灯组</label>
+                <el-select v-choice-only
                     v-model.number="selectedTrafficLightId" 
                     @change="onTrafficLightChange"
-                    placeholder="请选择红绿灯"
+                    placeholder="请选择灯组"
                     class="input-select"
                 >
                     <el-option
-                        v-for="id in trafficLightOptions"
-                        :key="id"
-                        :label="`#${id}`"
-                        :value="id"
+                        v-for="group in trafficLightGroups"
+                        :key="group.mode"
+                        :label="group.label"
+                        :value="group.mode"
                     />
                 </el-select>
             </div>
@@ -112,6 +112,16 @@
             <button class="btn btn-primary" @click="updateTrafficLightSettings" :disabled="updating">
                 <fa icon="refresh"></fa> {{ updating ? '更新中...' : '更新时长' }}
             </button>
+            <section class="tidal" aria-label="潮汐灯组">
+                <label class="item-label">潮汐灯组</label>
+                <div class="tidal-options">
+                    <button v-for="(name, id) in directions" :key="id" type="button"
+                        :aria-pressed="lane?.direction === id"
+                        :disabled="!lane || lane.phase !== 0 || sendingLane || lane.direction === id"
+                        @click="switchLane(id)">{{ name }}</button>
+                </div>
+                <small role="status">{{ laneText }}</small>
+            </section>
         </div>
         <div class="form-group">
             <label class="form-label"
@@ -121,11 +131,12 @@
                 <div class="device-row">
                     <div class="device-label">
                         <fa icon="parking" class="device-icon"></fa>
-                        <span>停车抬杠</span>
+                        <span>停车抬杆</span>
                     </div>
                     <div class="device-switch">
                         <el-switch
                             v-model="lightSettings.barrier"
+                            @change="enqueueLightingUpdate('barrier', $event)"
                             active-color="#13ce66"
                         />
                     </div>
@@ -138,6 +149,7 @@
                     <div class="device-switch">
                         <el-switch
                             v-model="lightSettings.ambient"
+                            @change="enqueueLightingUpdate('ambient', $event)"
                             active-color="#13ce66"
                         />
                     </div>
@@ -150,6 +162,7 @@
                     <div class="device-switch">
                         <el-switch
                             v-model="lightSettings.building"
+                            @change="enqueueLightingUpdate('building', $event)"
                             active-color="#13ce66"
                         />
                     </div>
@@ -162,6 +175,7 @@
                     <div class="device-switch">
                         <el-switch
                             v-model="lightSettings.street"
+                            @change="enqueueLightingUpdate('street', $event)"
                             active-color="#13ce66"
                         />
                     </div>
@@ -179,6 +193,50 @@ import { SANDBOX_LIGHTING_PROTOCOL } from '@/constants/messageTypes.js';
 import { invoke } from '@tauri-apps/api/core';
 import { debug as plDebug, info as plInfo, warn as plWarn, error as plError } from '@tauri-apps/plugin-log';
 import { MjpegPlayer } from '@/utils/mjpegPlayer.js';
+
+import { tidalStatus } from '@/utils/tidalStatus.js';
+
+const directions = ['东 → 西', '西 → 东'];
+const tick = ref(performance.now());
+const sendingLane = ref(false);
+const lane = computed(() => {
+    const data = tidalStatus.value;
+    return data && tick.value - data.received < 1500 ? data : null;
+});
+const laneText = computed(() => {
+    if (!lane.value) return '等待工控机上报方向';
+    const { phase, waiting, direction } = lane.value;
+    if (phase === 0) return sendingLane.value ? '正在请求换向' : '当前通行方向  ' + directions[direction];
+    const cars = Array.from({ length: 8 }, (_, i) => i + 1).filter(id => waiting & (1 << (id - 1)));
+    if (!waiting) return '正在切换方向';
+    if (phase === 2) return cars.join('、') + ' 号车未回复，请检查连接';
+    return '等待车辆驶出潮汐车道（' + cars.join('、') + ' 号车）';
+});
+const laneTimer = setInterval(() => { tick.value = performance.now(); }, 250);
+let laneTimeout, requestedLane;
+watch(lane, value => {
+    if (value?.phase || !value || value.direction === requestedLane) sendingLane.value = false;
+});
+async function switchLane(direction) {
+    if (!lane.value || lane.value.phase || sendingLane.value || direction === lane.value.direction) return;
+    requestedLane = direction;
+    sendingLane.value = true;
+    clearTimeout(laneTimeout);
+    laneTimeout = setTimeout(() => {
+        if (sendingLane.value && lane.value?.direction !== direction) Toast.warning('未收到换向确认');
+        sendingLane.value = false;
+    }, 2000);
+    try {
+        await invoke('send_tidal_direction', { direction });
+    } catch (error) {
+        sendingLane.value = false;
+        Toast.warning('潮汐车道换向请求失败，' + String(error));
+    }
+}
+onBeforeUnmount(() => {
+    clearInterval(laneTimer);
+    clearTimeout(laneTimeout);
+});
 
 // 摄像头相关
 const cameras = ref([]);
@@ -234,53 +292,57 @@ const trafficSettings = ref({
     greenLight: 60,
 });
 
-// 红绿灯编号与数量
-const selectedTrafficLightId = ref(1);
-const trafficLightCount = ref(0);
-const trafficLightOptions = computed(() => {
-    const count = Math.max(1, Number(trafficLightCount.value || 0));
-    return Array.from({ length: count }, (_, i) => i + 1);
-});
+// 太原东西向接 L，南北向接 H，配时模式沿用工控机的编号
+const trafficLightGroups = [
+    { label: '#0 东西向（L）', mode: 1 },
+    { label: '#1 南北向（H）', mode: 2 },
+];
+const selectedTrafficLightId = ref(trafficLightGroups[0].mode);
 
 const lightSettings = ref({
-    barrier: false, // 停车抬杠 - 默认关闭
-    ambient: true, // 环境灯
-    building: true, // 建筑灯
-    street: true, // 路灯
+    barrier: false, // 停车抬杆
+    ambient: false, // 环境灯
+    building: false, // 建筑灯
+    street: false, // 路灯
 });
 
 let pendingLightingPromise = Promise.resolve();
+const lastSent = { ...lightSettings.value };
+const pendingChanges = new Map();
 
-const enqueueLightingUpdate = () => {
-    const payload = {
-        barrier: lightSettings.value.barrier ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
-        ambient: lightSettings.value.ambient ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
-        building: lightSettings.value.building ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
-        street: lightSettings.value.street ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
-    };
+// 太原灯板的三路照明低电平点亮，界面开关按实物亮灭来显示
+const lightingBit = (enabled) => enabled ? 0 : 1;
 
+const enqueueLightingUpdate = (key, enabled) => {
+    const change = { key, enabled };
+    pendingChanges.set(key, change);
     pendingLightingPromise = pendingLightingPromise.then(async () => {
-        if (!window.socketManager?.sendSandboxLightingControl) {
-            return;
-        }
+        // 四个开关共用一帧，不能把上次发送失败的抬杆请求带进下一条照明指令
+        const next = { ...lastSent, [key]: enabled };
         try {
-            await window.socketManager.sendSandboxLightingControl(payload);
+            if (!window.socketManager?.sendSandboxLightingControl) {
+                throw new Error('沙盘通信尚未就绪');
+            }
+            await window.socketManager.sendSandboxLightingControl({
+                barrier: next.barrier ? SANDBOX_LIGHTING_PROTOCOL.STATUS_ON : SANDBOX_LIGHTING_PROTOCOL.STATUS_OFF,
+                ambient: lightingBit(next.ambient),
+                building: lightingBit(next.building),
+                street: lightingBit(next.street),
+            });
+            lastSent[key] = enabled;
         } catch (error) {
-            console.error('发送沙盘灯光控制失败:', error);
-            Toast.warning('发送灯光控制指令失败');
-            throw error;
+            const message = key === 'barrier' ? '发送道闸控制指令失败' : '发送灯光控制指令失败';
+            console.error(message, error);
+            Toast.warning(message);
+        } finally {
+            // 同一开关可能已被再次点击，旧请求完成时不要覆盖新选择
+            if (pendingChanges.get(key) === change) {
+                pendingChanges.delete(key);
+                lightSettings.value[key] = lastSent[key];
+            }
         }
     });
 };
-
-// 监听灯光设置变化，只在用户手动操作时发送协议
-watch(
-    () => [lightSettings.value.barrier, lightSettings.value.ambient, lightSettings.value.building, lightSettings.value.street],
-    () => {
-        // 只在用户手动操作按钮时发送协议，不在初始化时发送
-        enqueueLightingUpdate();
-    }
-);
 
 // 切换编号时加载该编号的时长
 const onTrafficLightChange = async () => {
@@ -290,7 +352,9 @@ const onTrafficLightChange = async () => {
 // 从数据库加载所选红绿灯的时长
 const loadTrafficLightSettings = async () => {
     try {
-        const result = await TrafficLightAPI.getLightItem(Number(selectedTrafficLightId.value || 1));
+        const mode = selectedTrafficLightId.value;
+        const result = await TrafficLightAPI.getLightItem(mode);
+        if (selectedTrafficLightId.value !== mode) return;
         if (result.success && result.data) {
             trafficSettings.value.redLight = result.data.red_light_duration ?? 30;
             trafficSettings.value.greenLight = result.data.green_light_duration ?? 30;
@@ -307,13 +371,15 @@ const loadTrafficLightSettings = async () => {
 
 // 更新交通灯设置
 const updateTrafficLightSettings = async () => {
+    const lightId = selectedTrafficLightId.value;
+    const { redLight, greenLight } = trafficSettings.value;
     // 验证输入
-    if (trafficSettings.value.redLight < 1 || trafficSettings.value.redLight > 300) {
+    if (redLight < 1 || redLight > 300) {
         Toast.warning('红灯时长必须在1-300秒之间');
         return;
     }
     
-    if (trafficSettings.value.greenLight < 1 || trafficSettings.value.greenLight > 300) {
+    if (greenLight < 1 || greenLight > 300) {
         Toast.warning('绿灯时长必须在1-300秒之间');
         return;
     }
@@ -323,25 +389,25 @@ const updateTrafficLightSettings = async () => {
     try {
         // 发送到沙盘：先检查沙盘是否在线（有无沙盘连接）
         try {
-            if (!trafficLightOptions.value.includes(selectedTrafficLightId.value)) {
-                Toast.warning('请选择有效的红绿灯编号');
+            if (!trafficLightGroups.some((group) => group.mode === lightId)) {
+                Toast.warning('请选择有效的灯组');
                 return;
             }
             await invoke('send_sandbox_traffic_light_duration', {
-                lightId: selectedTrafficLightId.value,
-                redSeconds: trafficSettings.value.redLight,
-                greenSeconds: trafficSettings.value.greenLight
+                lightId,
+                redSeconds: redLight,
+                greenSeconds: greenLight
             });
             Toast.success('发送成功');
             // 发送成功后保存到DB，并刷新显示
             const save = await TrafficLightAPI.updateLightItem(
-                Number(selectedTrafficLightId.value),
-                Number(trafficSettings.value.redLight),
-                Number(trafficSettings.value.greenLight)
+                lightId,
+                Number(redLight),
+                Number(greenLight)
             );
             if (!save.success) {
                 console.warn('保存到数据库失败:', save.error);
-            } else {
+            } else if (selectedTrafficLightId.value === lightId) {
                 await loadTrafficLightSettings();
             }
         } catch (e) {
@@ -372,22 +438,6 @@ const loadCameras = async () => {
     } catch (error) {
         console.error('加载摄像头列表失败:', error);
         cameras.value = [];
-    }
-};
-
-// 读取沙盘服务设置（获取红绿灯数量）
-const loadSandboxServiceSettings = async () => {
-    try {
-        const res = await SandboxAPI.getServiceSettings();
-        if (res.success && res.data) {
-            const count = Number(res.data.traffic_light_count || 0);
-            trafficLightCount.value = count;
-            if (selectedTrafficLightId.value > Math.max(1, count)) {
-                selectedTrafficLightId.value = 1;
-            }
-        }
-    } catch (err) {
-        console.warn('读取沙盘服务设置失败:', err);
     }
 };
 
@@ -549,14 +599,13 @@ const startRTSPCamera = async (camera) => {
     }
 
     try {
-        try { await plInfo(`启动 GStreamer MJPEG 流: ${camera.rtsp_url}`); } catch (_) {}
+        try { await plInfo(`启动 GStreamer MJPEG 流: camera_id=${camera.id}`); } catch (_) {}
         
         // 标记正在建立连接
         isConnectingWebRTC.value = true;
         
         // 1. 启动 GStreamer RTSP → MJPEG 转换
         console.log(' 启动 GStreamer 流转换...');
-        console.log('   RTSP URL:', camera.rtsp_url);
         console.log('   摄像头 ID:', camera.id);
         
         await invoke('start_gstreamer_stream', {
@@ -909,7 +958,6 @@ const checkCameraPermission = async () => {
 
 // 组件挂载时加载设置
 onMounted(async () => {
-    await loadSandboxServiceSettings();
     await loadTrafficLightSettings();
     loadCameras();
     
@@ -925,6 +973,29 @@ onBeforeUnmount(() => {
 </script>
 
 <style lang="scss" scoped>
+.tidal {
+    display: grid;
+    gap: 8px;
+    margin-top: 8px;
+    small { line-height: 1.5; color: #b2cfdf; }
+}
+.tidal-options {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    button {
+        min-height: 44px;
+        font: inherit;
+        color: #d0edff;
+        background: rgba(18, 64, 92, .6);
+        border: 1px solid #356884;
+        border-radius: 6px;
+        cursor: pointer;
+        touch-action: manipulation;
+        &:disabled { opacity: .55; cursor: default; }
+        &[aria-pressed="true"] { color: #8effee; background: #084f54; border-color: #33d5bc; opacity: 1; }
+    }
+}
 .floating-control-panel {
     padding: 25px;
     height: 100%;

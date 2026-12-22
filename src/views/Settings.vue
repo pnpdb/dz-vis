@@ -26,7 +26,7 @@
                 <fa icon="car"> </fa>
                 车辆路径
             </label>
-            <el-select 
+            <el-select v-choice-only
                 v-model="selectedCar" 
                 placeholder="请选择车辆"
                 :loading="loading"

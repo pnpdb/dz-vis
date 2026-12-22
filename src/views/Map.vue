@@ -174,7 +174,7 @@ import { SEND_MESSAGE_TYPES, CONSTRUCTION_MARKER_PROTOCOL } from '@/constants/me
 import vehicleBridge from '@/utils/vehicleBridge.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
 import { TIMING } from '@/constants';
-import { modelToVehicleCoordinates, applyOffsetToSend } from '@/utils/coordinateTransform.js';
+import { mapPoint, worksPayload } from '@/utils/coordinateTransform.js';
 import { useCarStore } from '@/stores/car.js';
 
 // 实时数据
@@ -333,20 +333,18 @@ const constructionSelected = ref({ x: 0, z: 0, id: null });
 
 const startConstructionMark = () => {
     // 启用简单的点选择模式（不需要朝向）
-    startPointSelectionMode(({ x, y, z }) => {
+    startPointSelectionMode(({ x, y, z, onDeck }) => {
         // 结束选择模式
         stopPointSelectionMode();
         
         // 将模型局部坐标转换为车辆坐标系用于显示
-        const vehicleCoords = modelToVehicleCoordinates(x, z);
+        const vehicleCoords = mapPoint(x, z);
         
         // 先创建临时施工标记（使用模型局部坐标，包括Y坐标）
         const res = createConstructionMarkerAt(x, z, { y });
         // 计算高程Z：模型Y - 路面基准高度
         const roadY = getRoadSurfaceY();
-        const rawElevation = Math.max(0, (y ?? 0) - roadY);
-        // 地面阈值：路面mesh厚度导致的微小偏差（<0.01m）视为地面
-        const elevationZ = rawElevation < 0.01 ? 0 : rawElevation;
+        const elevationZ = onDeck ? Math.max(0, y - roadY) : 0;
         
         if (res) {
             // 显示车辆坐标系的坐标，但保存模型坐标用于后续操作
@@ -384,20 +382,7 @@ const confirmConstructionPoint = async () => {
             const allMarkers = getConstructionMarkersDetails();
             
             // 转换为车辆坐标系用于广播（包含高程Z）
-            const roadY = getRoadSurfaceY();
-            const markersInVehicleCoords = allMarkers.map(marker => {
-                const vehicleCoords = modelToVehicleCoordinates(marker.modelX, marker.modelZ);
-                // 应用偏移量（发送坐标减偏移量）
-                const finalCoords = applyOffsetToSend(vehicleCoords.x, vehicleCoords.y);
-                // 计算高程Z：模型Y坐标 - 路面基准高度
-                const elevationZ = Math.max(0, (marker.modelY ?? 0) - roadY);
-                return {
-                    id: marker.id,
-                    x: finalCoords.x,  // 应用偏移后的车辆坐标系
-                    z: finalCoords.y,  // 车辆坐标系的Y映射到协议的Z
-                    elevationZ: elevationZ  // 高程Z（米）
-                };
-            });
+            const markersInVehicleCoords = worksPayload(allMarkers);
             
             console.log('🚧 广播施工标记（应用偏移后）:', markersInVehicleCoords);
             

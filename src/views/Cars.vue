@@ -119,7 +119,7 @@ const handleMenuVisibilityChanged = (settings) => {
 
 // 平行驾驶按钮点击事件
 const navigateToParallelDriving = () => {
-    router.push({ name: 'ParallelDriving' });
+    router.push({ name: 'ParallelDriving', query: { vehicleId: selectedCar.value } });
 };
 
 // 移除模拟状态监控，使用真实的连接状态

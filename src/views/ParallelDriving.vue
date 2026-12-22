@@ -69,7 +69,7 @@
                   <div class="speed">
                     <span class="speed-counter">{{ displaySpeed }}</span>
                   </div>
-                  <div class="unit">速度</div>
+                  <div class="unit">m/s</div>
                 </div>
               </div>
             </div>
@@ -149,18 +149,16 @@
             </div>
             <div class="minimap">
               <div class="map-coordinates-header">
-                [X: {{ vehicleCoords.x.toFixed(2) }} m, Y: {{ vehicleCoords.y.toFixed(2) }} m]
-                <span v-if="!vehicleConnected" class="disconnected-text">(断开连接)</span>
+                <span v-if="vehicleCoords">[X: {{ vehicleCoords.x.toFixed(2) }} m, Y: {{ vehicleCoords.y.toFixed(2) }} m]</span>
+                <span v-else>{{ vehicleConnected ? '等待车辆位置' : '断开连接' }}</span>
               </div>
-              <div class="map-background">
-                <img src="/Image/map.png" alt="地图" class="map-image" />
-                <div class="vehicle-marker" 
-                     :class="{ 'disconnected': !vehicleConnected }"
-                     :style="{ 
-                       left: vehiclePosition.x + '%', 
-                       top: vehiclePosition.y + '%' 
-                     }">
-                  <div class="vehicle-dot" :class="{ 'disconnected': !vehicleConnected }"></div>
+              <div class="map-viewport">
+                <div class="map-background">
+                  <img src="/Image/ty-minimap.png" alt="太原沙盘俯视图" class="map-image" />
+                  <div v-if="vehiclePosition" class="vehicle-marker"
+                       :style="{ left: vehiclePosition.x + '%', top: vehiclePosition.y + '%' }">
+                    <div class="vehicle-dot"></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -177,7 +175,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { invoke } from '@tauri-apps/api/core'
 import Toast from '@/utils/toast.js'
 import { parseVehicleId, compareVehicleId } from '@/utils/vehicleTypes.js'
-import eventBus, { EVENTS } from '@/utils/eventBus.js'
+import { dashboardReading } from '@/utils/dashboardReading.js'
 import { useCarStore } from '@/stores/car.js'
 import { videoStreamManager } from '@/utils/videoStreamManager.js'
 import { vehicleToMapPercent } from '@/utils/coordinateTransform.js'
@@ -189,7 +187,7 @@ const carStore = useCarStore()
 const appTitle = ref('渡众智能沙盘云控平台')
 
 const deriveVehicleId = () => {
-  const queryId = parseVehicleId(route.query.vehicleId)
+  const queryId = parseVehicleId(route.query.vehicleId, 0)
   if (queryId) {
     return queryId
   }
@@ -211,34 +209,26 @@ const deriveVehicleId = () => {
   return 1
 }
 
-const currentVehicleId = ref(deriveVehicleId())
+const currentVehicleId = computed(deriveVehicleId)
 const currentRouteName = computed(() => router.currentRoute.value?.name)
 const isRouteVisible = computed(() => currentRouteName.value === 'ParallelDriving')
 
 const videoSrc = ref('')
 const lastFrameTime = ref(0)
 const frameRate = ref(0)
-const vehicleConnected = ref(false)
-
-const currentSpeed = ref(0)
-const steeringAngle = ref(0)
-const batteryLevel = ref(0)
-const currentGear = ref('P')
-const vehicleCoords = ref({ x: 2.405, y: 1.405 })
-
-// 位置地图坐标转换
-// 使用封装的坐标转换函数将车辆坐标转换为地图上的百分比位置
+// 直接读当前车的状态，进页面时也能显示静止车辆最近一帧
+const reading = computed(() => dashboardReading(carStore.vehicles, currentVehicleId.value))
+const vehicleConnected = computed(() => reading.value.connected)
+const currentSpeed = computed(() => reading.value.speed)
+const steeringAngle = computed(() => reading.value.steering)
+const batteryLevel = computed(() => reading.value.battery)
+const currentGear = computed(() => reading.value.gear)
+const vehicleCoords = computed(() => reading.value.position)
 const vehiclePosition = computed(() => {
-  return vehicleToMapPercent(vehicleCoords.value.x, vehicleCoords.value.y)
+  const coords = vehicleCoords.value
+  return coords && vehicleToMapPercent(coords.x, coords.y)
 })
-
-const displaySpeed = computed(() => {
-  const numSpeed = Number(currentSpeed.value)
-  if (numSpeed === 0) {
-    return '0'
-  }
-  return numSpeed.toFixed(2)
-})
+const displaySpeed = computed(() => currentSpeed.value?.toFixed(2) ?? '--')
 
 const resetVideoState = () => {
   if (videoSrc.value && videoSrc.value.startsWith('blob:')) {
@@ -292,63 +282,7 @@ const handleVideoFrame = ({ blobUrl, timeout, frame, stats, fps }) => {
   }
 }
 
-const handleVehicleInfoUpdate = (payload) => {
-  const detail = payload?.detail ?? payload
-  if (!detail) {
-    return
-  }
-  
-  const targetId = currentVehicleId.value
-  if (!compareVehicleId(detail.vehicleId, targetId) && !compareVehicleId(detail.carId, targetId)) {
-    return
-  }
-  vehicleConnected.value = true
-  if (typeof detail.speed === 'number') {
-    currentSpeed.value = Math.max(0, Math.min(1, detail.speed))
-  }
-  if (typeof detail.steeringAngle === 'number') {
-    steeringAngle.value = Math.max(-540, Math.min(540, detail.steeringAngle))
-  }
-  if (typeof detail.battery === 'number') {
-    batteryLevel.value = Math.max(0, Math.min(100, Math.round(detail.battery)))
-  }
-  const gear = detail.gear ?? 'P'
-  currentGear.value = typeof gear === 'string' ? gear : String(gear)
-  if (detail.position?.x !== undefined && detail.position?.y !== undefined) {
-    // detail.position 已经包含了偏移（在car.js的store中已处理）
-    vehicleCoords.value = { 
-      x: detail.position.x, 
-      y: detail.position.y 
-    }
-  }
-}
-
-const handleVehicleConnectionStatus = (payload) => {
-  const detail = payload?.detail ?? payload
-  if (!detail) {
-    return
-  }
-  const targetId = currentVehicleId.value
-  if (!compareVehicleId(detail.carId, targetId)) {
-    return
-  }
-  vehicleConnected.value = Boolean(detail?.isConnected)
-  if (!vehicleConnected.value) {
-    currentSpeed.value = 0
-    steeringAngle.value = 0
-    batteryLevel.value = 0
-    currentGear.value = 'P'
-  }
-}
-
 watch(isRouteVisible, updateVideoSubscription)
-watch(() => carStore.selectedCarId, (newId) => {
-  const parsedId = parseVehicleId(newId)
-  if (parsedId && parsedId !== currentVehicleId.value) {
-    currentVehicleId.value = parsedId
-  }
-})
-
 watch(currentVehicleId, (vehicleId, prevVehicleId) => {
   if (prevVehicleId !== undefined) {
     videoStreamManager.unsubscribe(prevVehicleId, handleVideoFrame)
@@ -357,20 +291,12 @@ watch(currentVehicleId, (vehicleId, prevVehicleId) => {
   if (isRouteVisible.value) {
     videoStreamManager.subscribe(vehicleId, handleVideoFrame)
   }
-  eventBus.emit(EVENTS.REQUEST_VEHICLE_STATUS, { vehicleId })
 })
 
-onMounted(() => {
-  updateVideoSubscription()
-  eventBus.on(EVENTS.VEHICLE_INFO_UPDATE, handleVehicleInfoUpdate)
-  eventBus.on(EVENTS.VEHICLE_CONNECTION_STATUS, handleVehicleConnectionStatus)
-  eventBus.emit(EVENTS.REQUEST_VEHICLE_STATUS, { vehicleId: currentVehicleId.value })
-})
+onMounted(updateVideoSubscription)
 
 onBeforeUnmount(() => {
   videoStreamManager.unsubscribe(currentVehicleId.value, handleVideoFrame)
-  eventBus.off(EVENTS.VEHICLE_INFO_UPDATE, handleVehicleInfoUpdate)
-  eventBus.off(EVENTS.VEHICLE_CONNECTION_STATUS, handleVehicleConnectionStatus)
 })
 
 // 返回主界面
@@ -1013,22 +939,28 @@ const goBack = async () => {
   min-height: 0; /* 允许缩小 */
 }
 
+.map-viewport {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+
+/* 取围挡内侧的实际比例，让定位点和底图共用同一个矩形 */
 .map-background {
-  width: 100%;
-  max-height: 100%; /* 限制最大高度 */
-  aspect-ratio: 481 / 281; /* 保持图片原始宽高比 */
+  width: min(100cqw, calc(100cqh * 588 / 488));
+  aspect-ratio: 588 / 488;
   position: relative;
-  border: 2px solid rgba(0, 240, 255, 0.3);
-  border-radius: 8px;
+  outline: 1px solid rgba(0, 240, 255, 0.35);
+  border-radius: 6px;
   overflow: hidden;
-  background: #000000;
 }
 
 .map-image {
+  display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain; /* 按比例缩放，不拉伸变形 */
-  opacity: 0.8;
 }
 
 .vehicle-marker {
@@ -1125,13 +1057,6 @@ const goBack = async () => {
   animation: pulse-red 2s infinite;
 }
 
-.disconnected-text {
-  color: #ef4444;
-  font-size: 12px;
-  margin-left: 8px;
-  opacity: 0.8;
-}
-
 @keyframes pulse-green {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }
@@ -1142,25 +1067,4 @@ const goBack = async () => {
   50% { opacity: 0.3; }
 }
 
-/* 车辆标记断开连接样式 */
-.vehicle-marker.disconnected {
-  opacity: 0.6;
-}
-
-.vehicle-dot.disconnected {
-  background: linear-gradient(135deg, #6b7280, #9ca3af);
-  border: 2px solid #ef4444;
-  animation: pulse-disconnected 2s infinite;
-}
-
-@keyframes pulse-disconnected {
-  0%, 100% { 
-    transform: translate(-50%, -50%) scale(1);
-    opacity: 0.6;
-  }
-  50% { 
-    transform: translate(-50%, -50%) scale(1.1);
-    opacity: 0.3;
-  }
-}
 </style>

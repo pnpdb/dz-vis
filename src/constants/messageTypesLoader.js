@@ -92,6 +92,8 @@ function getDefaultConfig() {
             HEARTBEAT: 0x0001,
             VEHICLE_INFO: 0x0002,
             SANDBOX_TRAFFIC_LIGHT_STATUS: 0x3001,
+            SANDBOX_TIDAL_STATUS: 0x3003,
+            SANDBOX_GATE_STATUS: 0x3002,
         },
         send_message_types: {
             VEHICLE_CONTROL: 0x1001,

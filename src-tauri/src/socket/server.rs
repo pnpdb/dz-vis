@@ -114,12 +114,6 @@ impl SocketServer {
                     if configured_ip == remote_ip {
                         is_sandbox = true;
                         info!("沙盘连接已识别");
-                        if let Err(e) = app_handle.emit("sandbox-connect", serde_json::json!({
-                            "ip": remote_ip,
-                            "addr": addr.to_string()
-                        })) {
-                            error!("通知前端沙盘连接失败: {}", e);
-                        }
                     } else {
                         debug!("沙盘IP不匹配: 配置={}, 实际={}", configured_ip, remote_ip);
                     }
@@ -168,6 +162,12 @@ impl SocketServer {
                     addr,
                     sender: tx.clone(),
                 });
+            }
+            if let Err(e) = app_handle.emit("sandbox-connect", serde_json::json!({
+                "ip": addr.ip().to_string(),
+                "addr": addr.to_string()
+            })) {
+                error!("通知前端沙盘连接失败: {}", e);
             }
             info!("沙盘服务连接已建立: {} (IP: {})", addr, addr.ip());
         }
@@ -282,8 +282,6 @@ impl SocketServer {
                                 if let Some(parser) = sandbox_parser.as_mut() {
                                     parser.feed_data(&buffer[..n]);
                                     while let Ok(Some(message)) = parser.try_parse_message() {
-                                        // 记录日志
-                                        sandbox_logger::handle_parsed_message(&message);
                                         // 发送到前端
                                         Self::handle_message(
                                             message,
@@ -298,6 +296,9 @@ impl SocketServer {
                             } else {
                                 vehicle_parser.feed_data(&buffer[..n]);
                                 while let Ok(Some(message)) = vehicle_parser.try_parse_message() {
+                                    if matches!(message.message_type, MessageTypes::SANDBOX_GATE_STATUS | MessageTypes::SANDBOX_TIDAL_STATUS) {
+                                        continue;
+                                    }
                                     if let Some((new_id, new_name)) = Self::handle_message(
                                         message,
                                         vehicle_id,
@@ -314,14 +315,6 @@ impl SocketServer {
                         }
                         Err(e) => {
                             warn!("{} 连接异常: {}", vehicle_name, e);
-                            if is_sandbox {
-                                let mut sandbox = sandbox_manager.write();
-                                *sandbox = None;
-                                let _ = app_handle.emit("sandbox-disconnect", serde_json::json!({
-                                    "ip": addr.ip().to_string(),
-                                    "addr": addr.to_string()
-                                }));
-                            }
                             break;
                         }
                     }
@@ -362,7 +355,12 @@ impl SocketServer {
         // Clean up connections
         if is_sandbox {
             let mut sandbox = sandbox_manager.write();
+            // 工控机重连后，旧连接的收尾不能把新连接标成离线
+            if !sandbox.as_ref().is_some_and(|conn| conn.sender.same_channel(&tx)) {
+                return Ok(());
+            }
             *sandbox = None;
+            drop(sandbox);
             if let Err(e) = app_handle.emit("sandbox-disconnect", serde_json::json!({
                 "ip": addr.ip().to_string(),
                 "addr": addr.to_string()
@@ -458,32 +456,31 @@ impl SocketServer {
             } else if let Some(err) = result.error {
                 warn!("路径文件选择解析失败: {}", err);
             }
-        } else if message.message_type == MessageTypes::SANDBOX_TRAFFIC_LIGHT_STATUS {
-            let mut parser = ProcessingProtocolParser::new(false);
-            let result = parser.parse_protocol(message.message_type, &message.data);
-            if result.success {
-                if let Some(ParsedProtocolData::SandboxTrafficLightStatus(status)) = result.data {
-                    info!("沙盘红绿灯状态: {} 个灯", status.lights.len());
-                    for light in &status.lights {
-                        let color_text = match light.color {
-                            1 => "红灯",
-                            2 => "绿灯",
-                            3 => "黄灯",
-                            other => {
-                                warn!("沙盘红绿灯状态未知颜色 {}", other);
-                                "未知"
-                            }
-                        };
-                        info!("  - 灯{}: {} 剩余 {} 秒", light.index, color_text, light.remaining);
-                    }
-                    parsed_payload = Some(serde_json::json!({
-                        "type": "sandbox_traffic_light_status",
-                        "lights": status.lights
-                    }));
-                }
-            } else if let Some(err) = result.error {
-                warn!("沙盘红绿灯状态解析失败: {}", err);
+        } else if message.message_type == MessageTypes::SANDBOX_TIDAL_STATUS {
+            let [direction, phase, waiting] = message.data.as_slice() else { return None };
+            if *direction > 1 || *phase > 2 || (*phase == 0 && *waiting != 0) {
+                return None;
             }
+            parsed_payload = Some(serde_json::json!({
+                "type": "sandbox_tidal_status", "direction": direction,
+                "phase": phase, "waiting": waiting
+            }));
+        } else if matches!(message.message_type, MessageTypes::SANDBOX_TRAFFIC_LIGHT_STATUS | MessageTypes::SANDBOX_GATE_STATUS) {
+            let result = ProcessingProtocolParser::new(false).parse_protocol(message.message_type, &message.data);
+            parsed_payload = match result.data {
+                Some(ParsedProtocolData::SandboxTrafficLightStatus(status)) => Some(serde_json::json!({
+                    "type": "sandbox_traffic_light_status",
+                    "lights": status.lights
+                })),
+                Some(ParsedProtocolData::SandboxGateStatus(mask)) => Some(serde_json::json!({
+                    "type": "sandbox_gate_status",
+                    "mask": mask
+                })),
+                _ => {
+                    warn!("沙盘状态解析失败: {:?}", result.error);
+                    return None;
+                }
+            };
         }
  
         let mut frontend_message = serde_json::json!({
@@ -637,28 +634,6 @@ impl SocketServer {
     }
 }
 
-mod sandbox_logger {
-    use super::*;
-
-    pub fn handle_parsed_message(message: &SocketMessage) {
-        let mut processing_parser = ProcessingProtocolParser::new(false);
-        let result = processing_parser.parse_protocol(message.message_type, &message.data);
-        if message.message_type == MessageTypes::SANDBOX_TRAFFIC_LIGHT_STATUS {
-            if let Some(ParsedProtocolData::SandboxTrafficLightStatus(status)) = result.data {
-                log::info!("[Sandbox] 红绿灯状态: {}", status.lights.len());
-                for light in status.lights {
-                    let color_text = match light.color {
-                        1 => "红",
-                        2 => "绿",
-                        3 => "黄",
-                        _ => "未知",
-                    };
-                    log::info!("  - 灯{}: {} 剩余 {} 秒", light.index, color_text, light.remaining);
-                }
-            }
-        }
-    }
-}
 
 fn floats_close(a: f64, b: f64, epsilon: f64) -> bool {
     (a - b).abs() <= epsilon

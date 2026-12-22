@@ -14,6 +14,8 @@ export const RECEIVE_MESSAGE_TYPES = {
     VEHICLE_INFO: 0x0002,                   // 车辆信息协议（车辆编号+速度+位置+电量+传感器状态）
     PATH_FILE_SELECTION: 0x0003,            // 路径文件选择（车辆发送路径编号列表）
     SANDBOX_TRAFFIC_LIGHT_STATUS: 0x3001,   // 沙盘红绿灯状态（沙盘服务发送）
+    SANDBOX_TIDAL_STATUS: 0x3003,
+    SANDBOX_GATE_STATUS: 0x3002,            // 太原道闸输出
 };
 
 // 发送消息类型 (发送给客户端)

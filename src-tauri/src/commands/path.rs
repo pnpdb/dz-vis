@@ -10,6 +10,7 @@ use crate::services::path_loader::PathLoader;
 pub struct PathPointWithOffset {
     pub x: f64,
     pub y: f64,
+    pub z: f64,
 }
 
 /// 路径数据响应
@@ -51,6 +52,7 @@ pub async fn get_merged_path_data(
         .map(|point| PathPointWithOffset {
             x: point.x + offset_x,
             y: point.y + offset_y,
+            z: point.z,
         })
         .collect();
 

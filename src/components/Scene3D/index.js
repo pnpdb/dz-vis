@@ -41,6 +41,7 @@ import {
     ACESFilmicToneMapping,
     SRGBColorSpace,
 } from 'three';
+import { info as logInfo, error as logError } from '@tauri-apps/plugin-log';
 import Stats from 'three/examples/jsm/libs/stats.module.js';
 import eventBus, { EVENTS } from '@/utils/eventBus.js';
 import { 
@@ -671,7 +672,7 @@ const loadModelsWithProgress = async () => {
 
     // 异步加载沙盘模型
     const loadFinalModel = async () => {
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             setTimeout(() => {
                 console.info('开始加载沙盘模型');
                 loadModelAsync(loader, '/models/sandbox.glb', 'sandbox', {
@@ -726,15 +727,21 @@ const loadModelsWithProgress = async () => {
                         
                         // 🎯 对齐沙盘模型
                         alignSandbox(sandboxModel, scene, '异步加载');
+                        // 正式版会移除 console，只在模型加入后的第一帧记录一次。
+                        const target = scene;
+                        const previous = target.onAfterRender;
+                        target.onAfterRender = function (...args) {
+                            target.onAfterRender = previous;
+                            previous.apply(this, args);
+                            const { triangles } = args[0].info.render;
+                            logInfo(`[WH] sandbox.glb 首帧 meshes=${meshCount} triangles=${triangles}`).catch(() => {});
+                        };
                     } else {
                         console.error('❌ 无法从models中获取沙盘模型！');
                     }
                     
                     resolve();
-                }).catch((error) => {
-                    console.error('沙盘模型加载失败:', error);
-                    resolve(); // 即使失败也继续
-                });
+                }).catch(reject);
             }, 500);
         });
     };
@@ -747,7 +754,7 @@ const loadModelsWithProgress = async () => {
         eventBus.emit(EVENTS.SCENE3D_PROGRESS, 100);
         
     } catch (error) {
-        console.error('模型加载过程中出现错误:', error);
+        logError(`[WH] sandbox.glb 加载失败 ${error?.message || error}`).catch(() => {});
         eventBus.emit(EVENTS.SCENE3D_PROGRESS, 100);
     }
 };
